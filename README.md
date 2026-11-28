@@ -50,17 +50,16 @@ pkgs.mkShell {
 }
 ```
 
-Enter the shell to install and run:
+Enter the shell and install Python dependencies:
 
 ```bash
 nix-shell
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
-note-pipeline sync --config config.yaml --dry-run
 ```
 
-For subsequent or scheduled runs without an interactive shell:
+Then, while inside `nix-shell`, follow [Configuration & Usage](#configuration--usage) to create `config.yaml` and run `note-pipeline` commands. Once configured, subsequent or scheduled runs without an interactive shell can use:
 
 ```bash
 nix-shell --run ".venv/bin/note-pipeline sync --config config.yaml"
