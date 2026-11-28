@@ -1,0 +1,47 @@
+# Supernote Google Drive -> Local Offline OCR -> Mirrored Google Drive Pipeline
+# Copy to config.yaml and fill in your Google Drive folder IDs and credentials.
+
+# Required: Google Drive folder IDs (from the folder URL: https://drive.google.com/drive/folders/<ID>)
+source_folder_id: "YOUR_SOURCE_DRIVE_FOLDER_ID"
+destination_folder_id: "YOUR_DESTINATION_DRIVE_FOLDER_ID"
+allow_same_source_and_dest: false
+
+# Google Drive authentication: "oauth" (recommended for personal Drive) or "service_account"
+auth_mode: "oauth"
+credentials_path: "./credentials.json"
+token_path: "~/.config/supernote-drive-ocr/token.json"
+include_shared_drives: true
+follow_shortcuts: false
+
+# Local persistent state database (ephemeral .note / temp PDF / OCR staging files are auto-deleted)
+state_db_path: "~/.local/share/supernote-drive-ocr/state.db"
+# temp_root: null
+
+# Supernote .note -> temporary PDF rendering (via supernotelib)
+vectorize: true
+enable_links: false
+
+# Local offline OCR (via OCRmyPDF + Tesseract)
+ocr_languages:
+  - "eng"
+ocr_force: true
+ocr_deskew: false
+ocr_optimize: 1
+ocr_jobs: 1
+
+# Destination update & collision behavior
+# update_strategy: "update_in_place" (preserves Drive links & version history) or "replace_file"
+update_strategy: "update_in_place"
+
+# Date postfix format applied to preserved destination files when a deleted source .note reappears
+collision_date_format: "%Y-%m-%d"
+collision_timezone: "local" # "local" or "utc"
+
+# Policy when colliding with an UNMANAGED destination-only file never created by this pipeline:
+# - "skip": leave the destination-only file untouched and log a conflict (safest default)
+# - "postfix_existing": rename the existing file with a date postfix and use canonical name for sync
+# - "postfix_new": keep destination-only file untouched and upload synced output with a date postfix
+unmanaged_collision_policy: "skip"
+
+# Concurrency (bounded worker pool for download -> render -> OCR -> upload)
+max_workers: 2
