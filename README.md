@@ -24,6 +24,69 @@ sudo apt-get update && sudo apt-get install -y tesseract-ocr tesseract-ocr-eng g
 brew install tesseract ghostscript qpdf
 ```
 
+### NixOS
+
+On NixOS, provide `python3`, `tesseract`, `ghostscript`, and `qpdf` along with `stdenv.cc.cc.lib` and `zlib` so prebuilt native Python wheels (such as `numpy`, `Pillow`, `lxml`, and `pikepdf`) can load inside `.venv`.
+
+> `pkgs.tesseract` bundles all Tesseract language packs by default. For a smaller closure, replace `tesseract` with `(tesseract.override { enableLanguages = [ "eng" ]; })`.
+
+**Option 1: Project shell (`shell.nix`)**
+
+Use the included [shell.nix](shell.nix) in the repository root:
+
+```nix
+{ pkgs ? import <nixpkgs> {} }:
+pkgs.mkShell {
+  packages = with pkgs; [
+    python3
+    tesseract
+    ghostscript
+    qpdf
+  ];
+  LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
+    pkgs.stdenv.cc.cc.lib
+    pkgs.zlib
+  ];
+}
+```
+
+Enter the shell to install and run:
+
+```bash
+nix-shell
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+note-pipeline sync --config config.yaml --dry-run
+```
+
+For subsequent or scheduled runs without an interactive shell:
+
+```bash
+nix-shell --run ".venv/bin/note-pipeline sync --config config.yaml"
+```
+
+**Option 2: Declarative system configuration (`/etc/nixos/configuration.nix`)**
+
+Add the prerequisites and enable `nix-ld` so `.venv` wheels work directly in any shell:
+
+```nix
+environment.systemPackages = with pkgs; [
+  python3
+  tesseract
+  ghostscript
+  qpdf
+];
+
+programs.nix-ld.enable = true;
+programs.nix-ld.libraries = with pkgs; [
+  stdenv.cc.cc.lib
+  zlib
+];
+```
+
+Apply the configuration with `sudo nixos-rebuild switch`, then follow the standard [Installation](#installation) and [Configuration & Usage](#configuration--usage) steps below.
+
 ## Installation
 
 ```bash
