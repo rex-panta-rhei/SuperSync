@@ -36,9 +36,10 @@ class PipelineConfig(BaseSettings):
     state_db_path: Path = Path("~/.local/share/supernote-drive-ocr/state.db")
     temp_root: Path | None = None
 
-    # Supernote rendering options
+    # Supernote rendering & embedded recognition options
     vectorize: bool = True
     enable_links: bool = False
+    use_embedded_recognition: bool = True
 
     # Local offline OCR options (OCRmyPDF + Tesseract)
     ocr_languages: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["eng"])
@@ -106,6 +107,7 @@ class PipelineConfig(BaseSettings):
             "renderer": "supernotelib",
             "vectorize": self.vectorize,
             "enable_links": self.enable_links,
+            "use_embedded_recognition": self.use_embedded_recognition,
             "ocr_engine": "ocrmypdf_tesseract",
             "ocr_languages": sorted(self.ocr_languages),
             "ocr_force": self.ocr_force,

@@ -46,6 +46,7 @@ class NoteSyncPipeline:
         self.renderer: NoteRenderer = renderer or SupernoteRenderer(
             vectorize=config.vectorize,
             enable_links=config.enable_links,
+            use_embedded_recognition=config.use_embedded_recognition,
         )
         self.ocr_engine: OcrEngine = ocr_engine or OcrMyPdfEngine(
             languages=config.ocr_languages,
@@ -238,15 +239,23 @@ class NoteSyncPipeline:
                 expected_md5 = None if note.md5_checksum.startswith("mtime:") else note.md5_checksum
                 self.drive.download_file(note.file_id, local_note, expected_md5=expected_md5)
 
-                # 2. Render Supernote .note -> temporary PDF
+                # 2. Render Supernote .note -> temporary PDF (+ embedded RTR text when enabled)
                 render_result = self.renderer.render_to_pdf(local_note, temp_pdf)
 
-                # 3. Run local offline OCR -> searchable PDF + plain text .txt
-                ocr_result = self.ocr_engine.process(
-                    render_result.temp_pdf_path,
-                    final_pdf,
-                    final_txt,
-                )
+                # 3. Build searchable PDF + plain text .txt (embedded RTR overlay + OCR fallback)
+                if self.config.use_embedded_recognition and render_result.embedded_pages:
+                    ocr_result = self.ocr_engine.process(
+                        render_result.temp_pdf_path,
+                        final_pdf,
+                        final_txt,
+                        embedded_pages=render_result.embedded_pages,
+                    )
+                else:
+                    ocr_result = self.ocr_engine.process(
+                        render_result.temp_pdf_path,
+                        final_pdf,
+                        final_txt,
+                    )
 
                 # 4. Upload/recreate outputs in mirrored destination Google Drive
                 pub = self.publisher.publish_outputs(
@@ -268,9 +277,17 @@ class NoteSyncPipeline:
                         detail=pub.conflict_reason,
                     )
 
+                if ocr_result.embedded_text_pages > 0:
+                    page_info = (
+                        f"{ocr_result.page_count}p: "
+                        f"{ocr_result.embedded_text_pages} embedded + "
+                        f"{ocr_result.ocr_fallback_pages} ocr"
+                    )
+                else:
+                    page_info = f"{ocr_result.page_count}p"
                 detail = (
                     f"{pub.action_taken} {pub.pdf_name} + {pub.txt_name} "
-                    f"({ocr_result.page_count}p, {ocr_result.extracted_chars} chars)"
+                    f"({page_info}, {ocr_result.extracted_chars} chars)"
                 )
                 return FileOutcome(
                     path=note.rel_note_path,

@@ -1,16 +1,35 @@
-"""Tests for SupernoteRenderer and real offline OcrMyPdfEngine (Tesseract)."""
+"""Tests for SupernoteRenderer, RTR text extraction, and hybrid OcrMyPdfEngine (Tesseract)."""
 
 from __future__ import annotations
 
+import base64
+import json
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import ocrmypdf
 import pytest
-from pypdf import PdfReader
+from pypdf import PdfReader, PdfWriter
 
+from note_pipeline.models import PageRecognition, RecognizedWord
 from note_pipeline.ocr import OcrMyPdfEngine
 from note_pipeline.render import SupernoteRenderer
 from tests.conftest import make_image_only_pdf
+
+
+def _make_multipage_image_pdf(page_lines: list[list[str]], out_path: Path) -> None:
+    writer = PdfWriter()
+    for idx, lines in enumerate(page_lines):
+        part_path = out_path.parent / f"{out_path.stem}_part_{idx}.pdf"
+        make_image_only_pdf(lines, part_path)
+        writer.append(str(part_path))
+        part_path.unlink()
+    with out_path.open("wb") as fh:
+        writer.write(fh)
+
+
+def _encode_jiix(payload: dict) -> bytes:
+    return base64.b64encode(json.dumps(payload).encode("utf-8"))
 
 
 def test_real_ocrmypdf_extracts_text_and_builds_searchable_pdf(tmp_path: Path) -> None:
@@ -30,6 +49,8 @@ def test_real_ocrmypdf_extracts_text_and_builds_searchable_pdf(tmp_path: Path) -
 
     assert result.page_count == 1
     assert result.extracted_chars > 10
+    assert result.embedded_text_pages == 0
+    assert result.ocr_fallback_pages == 1
     assert out_pdf.exists()
     assert out_txt.exists()
 
@@ -71,6 +92,7 @@ def test_supernote_renderer_invokes_supernotelib_and_validates_pdf(
     res = renderer.render_to_pdf(note_file, out_temp_pdf)
 
     assert res.page_count == 1
+    assert res.embedded_pages == {}
     assert out_temp_pdf.exists()
     fake_converter.convert.assert_called_once_with(-1, vectorize=True, enable_link=False)
 
@@ -91,3 +113,313 @@ def test_supernote_renderer_rejects_zero_page_notebook(
     renderer = SupernoteRenderer()
     with pytest.raises(ValueError, match="0 pages"):
         renderer.render_to_pdf(note_file, tmp_path / "out.pdf")
+
+
+def test_supernote_renderer_extracts_embedded_rtr_pages_and_bboxes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import supernotelib as sn
+
+    sample_pdf = tmp_path / "three_pages.pdf"
+    _make_multipage_image_pdf([["P1"], ["P2"], ["P3"]], sample_pdf)
+    pdf_bytes = sample_pdf.read_bytes()
+
+    note_file = tmp_path / "RtrNotebook.note"
+    note_file.write_bytes(b"SN_RTR_NOTE")
+
+    jiix_p0 = _encode_jiix(
+        {
+            "type": "Text",
+            "elements": [
+                {
+                    "type": "Text",
+                    "label": "Second line",
+                    "words": [
+                        {
+                            "label": "Second",
+                            "bounding-box": {"x": 15.0, "y": 40.0, "width": 25.0, "height": 8.0},
+                        },
+                        {"label": " "},
+                        {
+                            "label": "line",
+                            "bounding-box": {"x": 42.0, "y": 40.0, "width": 16.0, "height": 8.0},
+                        },
+                    ],
+                },
+                {
+                    "type": "Text",
+                    "label": "First line",
+                    "words": [
+                        {
+                            "label": "First",
+                            "bounding-box": {"x": 15.0, "y": 20.0, "width": 20.0, "height": 8.0},
+                        },
+                        {
+                            "label": "line",
+                            "bounding-box": {"x": 38.0, "y": 20.0, "width": 16.0, "height": 8.0},
+                        },
+                    ],
+                },
+            ],
+        }
+    )
+    jiix_p2 = _encode_jiix(
+        {
+            "type": "Text",
+            "elements": [
+                {
+                    "type": "Text",
+                    "label": "Landscape note",
+                    "words": [
+                        {
+                            "label": "Landscape",
+                            "bounding-box": {"x": 20.0, "y": 30.0, "width": 40.0, "height": 10.0},
+                        },
+                        {
+                            "label": "note",
+                            "bounding-box": {"x": 65.0, "y": 30.0, "width": 22.0, "height": 10.0},
+                        },
+                    ],
+                }
+            ],
+        }
+    )
+
+    page0 = MagicMock()
+    page0.get_recogn_status.return_value = sn.fileformat.Page.RECOGNSTATUS_DONE
+    page0.get_recogn_text.return_value = jiix_p0
+    page0.get_orientation.return_value = sn.fileformat.Page.ORIENTATION_VERTICAL
+
+    page1 = MagicMock()
+    page1.get_recogn_status.return_value = sn.fileformat.Page.RECOGNSTATUS_RUNNING
+    page1.get_recogn_text.return_value = None
+    page1.get_orientation.return_value = sn.fileformat.Page.ORIENTATION_VERTICAL
+
+    page2 = MagicMock()
+    page2.get_recogn_status.return_value = sn.fileformat.Page.RECOGNSTATUS_DONE
+    page2.get_recogn_text.return_value = jiix_p2
+    page2.get_orientation.return_value = sn.fileformat.Page.ORIENTATION_HORIZONTAL
+
+    pages = [page0, page1, page2]
+    fake_metadata = MagicMock()
+    fake_metadata.header = {"APPLY_EQUIPMENT": "N5"}
+
+    fake_notebook = MagicMock()
+    fake_notebook.is_realtime_recognition.return_value = True
+    fake_notebook.get_total_pages.return_value = 3
+    fake_notebook.get_page.side_effect = lambda idx: pages[idx]
+    fake_notebook.get_metadata.return_value = fake_metadata
+
+    fake_pdf_converter = MagicMock()
+    fake_pdf_converter.convert.return_value = pdf_bytes
+
+    monkeypatch.setattr(sn, "load_notebook", lambda path: fake_notebook)
+    monkeypatch.setattr(sn.converter, "PdfConverter", lambda nb: fake_pdf_converter)
+
+    # Enabled (default) extracts pages 0 and 2, skips page 1 (RECOGNSTATUS_RUNNING)
+    renderer = SupernoteRenderer(use_embedded_recognition=True)
+    res = renderer.render_to_pdf(note_file, tmp_path / "rendered_on.pdf")
+
+    assert res.page_count == 3
+    assert set(res.embedded_pages.keys()) == {0, 2}
+    assert res.embedded_pages[0].text == "First line\nSecond line"
+    assert [w.text for w in res.embedded_pages[0].words] == ["First", "line", "Second", "line"]
+    assert res.embedded_pages[0].coord_width == pytest.approx(162.6)
+    assert res.embedded_pages[0].coord_height == pytest.approx(216.7)
+    # Page 2 is horizontal so physical width/height swap
+    assert res.embedded_pages[2].text == "Landscape note"
+    assert res.embedded_pages[2].coord_width == pytest.approx(216.7)
+    assert res.embedded_pages[2].coord_height == pytest.approx(162.6)
+
+    # Disabled skips embedded recognition extraction entirely
+    renderer_off = SupernoteRenderer(use_embedded_recognition=False)
+    res_off = renderer_off.render_to_pdf(note_file, tmp_path / "rendered_off.pdf")
+    assert res_off.embedded_pages == {}
+
+
+def test_supernote_renderer_handles_standard_note_and_malformed_recogn_safely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import supernotelib as sn
+
+    sample_pdf = tmp_path / "two_pages.pdf"
+    _make_multipage_image_pdf([["STD1"], ["STD2"]], sample_pdf)
+    pdf_bytes = sample_pdf.read_bytes()
+
+    note_file = tmp_path / "Malformed.note"
+    note_file.write_bytes(b"SN_DATA")
+
+    page0 = MagicMock()
+    page0.get_recogn_status.side_effect = TypeError("missing RECOGNSTATUS")
+
+    page1 = MagicMock()
+    page1.get_recogn_status.return_value = sn.fileformat.Page.RECOGNSTATUS_DONE
+    page1.get_recogn_text.return_value = b"not-valid-base64-or-json!!!"
+    page1.get_orientation.return_value = sn.fileformat.Page.ORIENTATION_VERTICAL
+
+    pages = [page0, page1]
+    fake_notebook = MagicMock()
+    fake_notebook.is_realtime_recognition.return_value = True
+    fake_notebook.get_total_pages.return_value = 2
+    fake_notebook.get_page.side_effect = lambda idx: pages[idx]
+    fake_notebook.get_metadata.return_value = MagicMock(header={})
+
+    fake_pdf_converter = MagicMock()
+    fake_pdf_converter.convert.return_value = pdf_bytes
+
+    monkeypatch.setattr(sn, "load_notebook", lambda path: fake_notebook)
+    monkeypatch.setattr(sn.converter, "PdfConverter", lambda nb: fake_pdf_converter)
+
+    renderer = SupernoteRenderer(use_embedded_recognition=True)
+    res = renderer.render_to_pdf(note_file, tmp_path / "rendered.pdf")
+    assert res.page_count == 2
+    assert res.embedded_pages == {}
+
+    # Standard .note (is_realtime_recognition() == False)
+    fake_notebook.is_realtime_recognition.return_value = False
+    res_std = renderer.render_to_pdf(note_file, tmp_path / "rendered_std.pdf")
+    assert res_std.embedded_pages == {}
+
+
+def test_hybrid_all_embedded_skips_ocrmypdf_and_overlays_invisible_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    temp_pdf = tmp_path / "rtr_all.pdf"
+    out_pdf = tmp_path / "out.pdf"
+    out_txt = tmp_path / "out.txt"
+    _make_multipage_image_pdf([["STROKE IMAGE ONE"], ["STROKE IMAGE TWO"]], temp_pdf)
+
+    def _forbid_ocr(*args, **kwargs):
+        raise AssertionError("ocrmypdf.ocr must NOT be called when all pages have embedded text")
+
+    monkeypatch.setattr(ocrmypdf, "ocr", _forbid_ocr)
+
+    embedded_pages = {
+        0: PageRecognition(
+            page_index=0,
+            text="Quarterly review — café\nShipped v2",
+            words=(
+                RecognizedWord("Quarterly", 12.0, 20.0, 35.0, 8.0),
+                RecognizedWord("review", 50.0, 20.5, 24.0, 8.0),
+                RecognizedWord("—", 76.0, 20.0, 6.0, 8.0),
+                RecognizedWord("café", 84.0, 20.0, 18.0, 8.0),
+                RecognizedWord("Shipped", 12.0, 36.0, 28.0, 8.0),
+                RecognizedWord("v2", 43.0, 36.0, 10.0, 8.0),
+            ),
+            coord_width=157.8,
+            coord_height=210.4,
+        ),
+        1: PageRecognition(
+            page_index=1,
+            text="Plain text page without bounding boxes\nLine two",
+            words=(),
+        ),
+    }
+
+    engine = OcrMyPdfEngine(languages=["eng"], force_ocr=True)
+    result = engine.process(temp_pdf, out_pdf, out_txt, embedded_pages=embedded_pages)
+
+    assert result.page_count == 2
+    assert result.embedded_text_pages == 2
+    assert result.ocr_fallback_pages == 0
+    assert out_pdf.exists()
+    assert out_txt.exists()
+
+    txt_content = out_txt.read_text(encoding="utf-8")
+    assert txt_content == (
+        "Quarterly review — café\nShipped v2\n\nPlain text page without bounding boxes\nLine two\n"
+    )
+
+    reader = PdfReader(str(out_pdf))
+    assert len(reader.pages) == 2
+    p0_text = reader.pages[0].extract_text() or ""
+    p1_text = reader.pages[1].extract_text() or ""
+    assert "Quarterly" in p0_text
+    assert "café" in p0_text
+    assert "Shipped" in p0_text
+    assert "Plain text page without bounding boxes" in p1_text
+
+    # Confirm PDF content stream sets invisible text rendering mode (3 Tr)
+    p0_contents = reader.pages[0].get_contents()
+    assert p0_contents is not None
+    raw_stream = p0_contents.get_data()
+    assert b"3 Tr" in raw_stream
+
+
+def test_hybrid_mixed_notebook_uses_skip_text_and_combines_pages_in_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    temp_pdf = tmp_path / "mixed_3p.pdf"
+    out_pdf = tmp_path / "mixed_out.pdf"
+    out_txt = tmp_path / "mixed_out.txt"
+
+    _make_multipage_image_pdf(
+        [
+            ["IGNORED RASTER ONE"],
+            ["IGNORED RASTER TWO"],
+            ["FALLBACK TESSERACT 2026"],
+        ],
+        temp_pdf,
+    )
+
+    captured_kwargs: list[dict] = []
+    real_ocr = ocrmypdf.ocr
+
+    def _spy_ocr(*args, **kwargs):
+        captured_kwargs.append(dict(kwargs))
+        return real_ocr(*args, **kwargs)
+
+    monkeypatch.setattr(ocrmypdf, "ocr", _spy_ocr)
+
+    # Pages 0 and 1 have embedded Supernote text (consecutive pages test sidecar range skip!);
+    # Page 2 has no embedded text and must fall back to Tesseract.
+    embedded_pages = {
+        0: PageRecognition(
+            page_index=0,
+            text="Embedded Page One: Project Horizon",
+            words=(
+                RecognizedWord("Embedded", 10.0, 20.0, 32.0, 8.0),
+                RecognizedWord("Page", 45.0, 20.0, 18.0, 8.0),
+                RecognizedWord("One:", 65.0, 20.0, 16.0, 8.0),
+                RecognizedWord("Project", 84.0, 20.0, 25.0, 8.0),
+                RecognizedWord("Horizon", 112.0, 20.0, 28.0, 8.0),
+            ),
+            coord_width=157.8,
+            coord_height=210.4,
+        ),
+        1: PageRecognition(
+            page_index=1,
+            text="Embedded Page Two: Action Items",
+            words=(),
+        ),
+    }
+
+    engine = OcrMyPdfEngine(languages=["eng"], force_ocr=True, deskew=False, optimize=1, jobs=1)
+    result = engine.process(temp_pdf, out_pdf, out_txt, embedded_pages=embedded_pages)
+
+    assert len(captured_kwargs) == 1
+    assert captured_kwargs[0]["skip_text"] is True
+    assert captured_kwargs[0]["force_ocr"] is False
+
+    assert result.page_count == 3
+    assert result.embedded_text_pages == 2
+    assert result.ocr_fallback_pages == 1
+
+    txt = out_txt.read_text(encoding="utf-8")
+    assert "[OCR skipped" not in txt
+    idx_p0 = txt.index("Embedded Page One: Project Horizon")
+    idx_p1 = txt.index("Embedded Page Two: Action Items")
+    idx_p2 = txt.upper().index("FALLBACK")
+    assert idx_p0 < idx_p1 < idx_p2
+    assert "2026" in txt[idx_p2:]
+
+    reader = PdfReader(str(out_pdf))
+    assert len(reader.pages) == 3
+    p0_pdf_txt = reader.pages[0].extract_text() or ""
+    p1_pdf_txt = reader.pages[1].extract_text() or ""
+    p2_pdf_txt = (reader.pages[2].extract_text() or "").upper()
+    assert "Horizon" in p0_pdf_txt
+    assert "IGNORED" not in p0_pdf_txt.upper()
+    assert "Action Items" in p1_pdf_txt
+    assert "FALLBACK" in p2_pdf_txt
+    assert "2026" in p2_pdf_txt

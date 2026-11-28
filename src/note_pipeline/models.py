@@ -130,21 +130,46 @@ class PlannedAction:
 
 
 @dataclass(frozen=True)
+class RecognizedWord:
+    """A single recognized word with optional bounding box from Supernote JIIX data."""
+
+    text: str
+    x: float | None = None
+    y: float | None = None
+    width: float | None = None
+    height: float | None = None
+
+
+@dataclass(frozen=True)
+class PageRecognition:
+    """Embedded Supernote Real-Time Recognition (RTR) text extracted for a single page."""
+
+    page_index: int
+    text: str
+    words: tuple[RecognizedWord, ...] = ()
+    coord_width: float | None = None
+    coord_height: float | None = None
+
+
+@dataclass(frozen=True)
 class RenderResult:
     """Output metadata from rendering a .note file to a temporary PDF."""
 
     temp_pdf_path: Path
     page_count: int
+    embedded_pages: dict[int, PageRecognition] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
 class OcrResult:
-    """Output metadata from local offline OCR processing."""
+    """Output metadata from local offline OCR / hybrid recognition processing."""
 
     pdf_path: Path
     txt_path: Path
     page_count: int
     extracted_chars: int
+    embedded_text_pages: int = 0
+    ocr_fallback_pages: int = 0
 
 
 @dataclass
