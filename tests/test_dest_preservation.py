@@ -132,7 +132,11 @@ def test_source_modification_recreates_destination_files(
         # Updated in place with new searchable PDF and TXT content
         assert fake_drive.contents[pdf_id] == b"%PDF-SEARCHABLE\nEntry v2 updated"
         assert fake_drive.contents[txt_id] == b"Entry v2 updated\n"
-        assert set(fake_drive.children_map("dst_root").keys()) == {"Journal.pdf", "Journal.txt"}
+        assert set(fake_drive.children_map("dst_root").keys()) == {
+            "Journal.pdf",
+            "Journal.txt",
+            ".state.db",
+        }
 
 
 def test_delete_then_recreate_collision_postfixes_existing_with_date_and_handles_same_day_repeats(
@@ -164,7 +168,11 @@ def test_delete_then_recreate_collision_postfixes_existing_with_date_and_handles
         fake_drive.delete_source_file(g1.file_id)
         s2 = pipeline.run()
         assert s2.orphaned == 1
-        assert set(fake_drive.children_map("dst_root").keys()) == {"Meeting.pdf", "Meeting.txt"}
+        assert set(fake_drive.children_map("dst_root").keys()) == {
+            "Meeting.pdf",
+            "Meeting.txt",
+            ".state.db",
+        }
 
         # Generation 2: recreate Meeting.note ("BETA") -> Generation 1 renamed to _2026-11-27
         g2 = fake_drive.seed_file("src_root", "Meeting.note", b"BETA", file_id="src_gen2")
@@ -178,6 +186,7 @@ def test_delete_then_recreate_collision_postfixes_existing_with_date_and_handles
             "Meeting_2026-11-27.txt",
             "Meeting.pdf",
             "Meeting.txt",
+            ".state.db",
         }
         assert (
             fake_drive.contents[children_after_g2["Meeting_2026-11-27.txt"].file_id] == b"ALPHA\n"
@@ -202,6 +211,7 @@ def test_delete_then_recreate_collision_postfixes_existing_with_date_and_handles
             "Meeting_2026-11-27_2.txt",
             "Meeting.pdf",
             "Meeting.txt",
+            ".state.db",
         }
         assert (
             fake_drive.contents[children_after_g3["Meeting_2026-11-27.txt"].file_id] == b"ALPHA\n"
@@ -237,7 +247,7 @@ def test_unmanaged_destination_only_collision_skip_policy(
         assert summary.processed == 0
         # Unmanaged file must remain completely untouched
         assert fake_drive.contents[manual.file_id] == b"MANUAL_PDF_DO_NOT_OVERWRITE"
-        assert set(fake_drive.children_map("dst_root").keys()) == {"Report.pdf"}
+        assert set(fake_drive.children_map("dst_root").keys()) == {"Report.pdf", ".state.db"}
 
 
 def test_source_move_relocates_outputs_without_reocr(
@@ -307,4 +317,8 @@ def test_missing_destination_output_is_recreated_automatically(
 
         s2 = pipeline.run()
         assert s2.recreated == 1
-        assert set(fake_drive.children_map("dst_root").keys()) == {"Recover.pdf", "Recover.txt"}
+        assert set(fake_drive.children_map("dst_root").keys()) == {
+            "Recover.pdf",
+            "Recover.txt",
+            ".state.db",
+        }

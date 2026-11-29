@@ -13,8 +13,11 @@ token_path: "~/.config/supernote-drive-ocr/token.json"
 include_shared_drives: true
 follow_shortcuts: false
 
-# Local persistent state database (ephemeral .note / temp PDF / OCR staging files are auto-deleted)
+# Local persistent state database (partitioned locally under <parent>/<destination_folder_id>/state.db)
+# Ephemeral .note / temp PDF / OCR staging files are auto-deleted.
 state_db_path: "~/.local/share/supernote-drive-ocr/state.db"
+# Keep the latest snapshot (.state.db) in the root of destination_folder_id for bootstrap/multi-host sync
+sync_state_to_dest: true
 # temp_root: null
 
 # Supernote .note -> temporary PDF rendering & embedded RTR extraction (via supernotelib)

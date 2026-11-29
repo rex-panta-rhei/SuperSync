@@ -68,9 +68,11 @@ def test_e2e_recursive_sync_real_offline_ocr_idempotency_and_cleanup(
         # Verify destination-only file survived untouched
         assert fake_drive.contents[dest_only.file_id] == b"DEST_ONLY"
 
-        # Verify searchable PDF and plain text in destination Drive
+        # Verify searchable PDF and plain text in destination Drive (+ .state.db snapshot)
         dst_root_map = fake_drive.children_map("dst_root")
-        assert {"KeepMe.pdf", "Daily.pdf", "Daily.txt", "ClientA"} == set(dst_root_map.keys())
+        assert {"KeepMe.pdf", "Daily.pdf", "Daily.txt", "ClientA", ".state.db"} == set(
+            dst_root_map.keys()
+        )
         daily_txt = fake_drive.contents[dst_root_map["Daily.txt"].file_id].decode("utf-8").upper()
         assert "APOLLO" in daily_txt
 
@@ -93,7 +95,7 @@ def test_e2e_recursive_sync_real_offline_ocr_idempotency_and_cleanup(
         assert s2.failed == 0
         assert len(fake_drive.download_calls) == 1  # Only the fixed file was downloaded
 
-        # 4. Third run with no changes -> strictly zero downloads or uploads
+        # 4. Third run with no changes -> strictly zero downloads, uploads, or .state.db updates
         fake_drive.reset_counters()
         s3 = pipeline.run()
         assert s3.skipped == 3
@@ -101,6 +103,7 @@ def test_e2e_recursive_sync_real_offline_ocr_idempotency_and_cleanup(
         assert s3.recreated == 0
         assert fake_drive.download_calls == []
         assert fake_drive.upload_calls == []
+        assert fake_drive.update_content_calls == []
 
         # 5. Verify audit passes with 6 tracked outputs (3 PDFs + 3 TXTs)
         audit = verify_destination_state(fake_drive, state)
@@ -218,3 +221,107 @@ def test_e2e_hybrid_rtr_and_cache_invalidation_on_toggle(
         txt_ocr_only = fake_drive.contents[dst_map["Hybrid.txt"].file_id].decode("utf-8").upper()
         assert "RASTER ONLY PAGE ONE" in txt_ocr_only
         assert "MYSCRIPT" not in txt_ocr_only
+
+
+def test_e2e_multi_host_partitioned_state_bootstrap_and_opt_out(
+    fake_drive: FakeDriveBackend,
+    tmp_path: Path,
+    fixed_clock,
+) -> None:
+    from note_pipeline.state import open_state_store
+    from tests.test_dest_preservation import FastStubOcr, FastStubRenderer
+
+    note = fake_drive.seed_file("src_root", "Roadmap.note", b"Q4 ROADMAP")
+
+    # 1. Host A syncs into dst_root -> writes local partitioned state + uploads dst_root/.state.db
+    cfg_a = PipelineConfig(
+        source_folder_id="src_root",
+        destination_folder_id="dst_root",
+        state_db_path=tmp_path / "host_a" / "state.db",
+        temp_root=tmp_path / "host_a_tmp",
+        max_workers=1,
+    )
+    ocr_a = FastStubOcr()
+    with open_state_store(cfg_a, fake_drive) as state_a:
+        assert state_a.db_path == tmp_path / "host_a" / "dst_root" / "state.db"
+        p_a = NoteSyncPipeline(
+            config=cfg_a,
+            drive=fake_drive,
+            state=state_a,
+            renderer=FastStubRenderer(),
+            ocr_engine=ocr_a,
+            clock=fixed_clock,
+        )
+        s1 = p_a.run()
+        assert s1.processed == 1
+        assert ocr_a.calls == 1
+        assert ".state.db" in fake_drive.children_map("dst_root")
+        state_file_id = fake_drive.children_map("dst_root")[".state.db"].file_id
+
+        # No-op run on Host A must NOT upload or update .state.db
+        fake_drive.reset_counters()
+        s2 = p_a.run()
+        assert s2.skipped == 1
+        assert fake_drive.upload_calls == []
+        assert fake_drive.update_content_calls == []
+
+    # 2. Fresh Host B has no local state -> bootstraps from dst_root/.state.db -> ZERO re-OCR!
+    cfg_b = PipelineConfig(
+        source_folder_id="src_root",
+        destination_folder_id="dst_root",
+        state_db_path=tmp_path / "host_b" / "state.db",
+        temp_root=tmp_path / "host_b_tmp",
+        max_workers=1,
+    )
+    assert not cfg_b.resolved_state_db_path().exists()
+    ocr_b = FastStubOcr()
+    fake_drive.reset_counters()
+    with open_state_store(cfg_b, fake_drive) as state_b:
+        assert state_b.db_path == tmp_path / "host_b" / "dst_root" / "state.db"
+        assert state_file_id in fake_drive.download_calls
+
+        fake_drive.reset_counters()
+        p_b = NoteSyncPipeline(
+            config=cfg_b,
+            drive=fake_drive,
+            state=state_b,
+            renderer=FastStubRenderer(),
+            ocr_engine=ocr_b,
+            clock=fixed_clock,
+        )
+        s_b1 = p_b.run()
+        assert s_b1.skipped == 1
+        assert ocr_b.calls == 0
+        assert fake_drive.upload_calls == []
+        assert fake_drive.update_content_calls == []
+
+        # Host B processes a modified note -> updates .state.db in place (same file_id)
+        fake_drive.modify_file_bytes(note.file_id, b"Q4 ROADMAP REV2")
+        s_b2 = p_b.run()
+        assert s_b2.recreated == 1
+        assert ocr_b.calls == 1
+        assert fake_drive.children_map("dst_root")[".state.db"].file_id == state_file_id
+        assert state_file_id in fake_drive.update_content_calls
+
+    # 3. Separate destination with sync_state_to_dest=False keeps local partition, never uploads
+    fake_drive.add_root_folder("dst_local_only", "LocalOnly")
+    cfg_opt_out = PipelineConfig(
+        source_folder_id="src_root",
+        destination_folder_id="dst_local_only",
+        state_db_path=tmp_path / "host_a" / "state.db",
+        sync_state_to_dest=False,
+        max_workers=1,
+    )
+    with open_state_store(cfg_opt_out, fake_drive) as state_local:
+        assert state_local.db_path == tmp_path / "host_a" / "dst_local_only" / "state.db"
+        p_local = NoteSyncPipeline(
+            config=cfg_opt_out,
+            drive=fake_drive,
+            state=state_local,
+            renderer=FastStubRenderer(),
+            ocr_engine=FastStubOcr(),
+            clock=fixed_clock,
+        )
+        s_local = p_local.run()
+        assert s_local.processed == 1
+        assert ".state.db" not in fake_drive.children_map("dst_local_only")

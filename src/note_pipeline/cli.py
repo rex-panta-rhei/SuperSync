@@ -13,7 +13,7 @@ from rich.table import Table
 from note_pipeline.config import load_config
 from note_pipeline.drive_client import GoogleDriveClient, load_credentials
 from note_pipeline.pipeline import NoteSyncPipeline, verify_destination_state
-from note_pipeline.state import StateStore
+from note_pipeline.state import StateStore, open_state_store
 
 app = typer.Typer(
     name="note-pipeline",
@@ -89,7 +89,7 @@ def sync(
     creds = load_credentials(cfg)
     drive = GoogleDriveClient(creds, include_shared_drives=cfg.include_shared_drives)
 
-    with StateStore(cfg.state_db_path) as state:
+    with open_state_store(cfg, drive) as state:
         pipeline = NoteSyncPipeline(config=cfg, drive=drive, state=state)
         summary = pipeline.run(dry_run=dry_run, force=force)
 
@@ -126,7 +126,7 @@ def status(
 ) -> None:
     """Display tracked source files, preserved orphaned files, conflicts, and last sync stats."""
     cfg = load_config(config_file)
-    with StateStore(cfg.state_db_path) as state:
+    with StateStore(cfg.resolved_state_db_path()) as state:
         records = state.list_drive_files()
         last_run = state.get_last_sync_run()
 
@@ -165,7 +165,7 @@ def verify(
     creds = load_credentials(cfg)
     drive = GoogleDriveClient(creds, include_shared_drives=cfg.include_shared_drives)
 
-    with StateStore(cfg.state_db_path) as state:
+    with open_state_store(cfg, drive) as state:
         report = verify_destination_state(drive, state)
 
     console.print(f"[green]OK:[/green] {len(report['ok'])}")
