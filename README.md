@@ -1,11 +1,11 @@
 # Supernote Google Drive Offline OCR Pipeline (`supernote-drive-ocr`)
 
-A Python pipeline that recursively syncs **Supernote `.note`** files from a Google Drive folder, renders each file locally to an ephemeral temporary PDF (`supernotelib`), runs **purely local/offline OCR** (`OCRmyPDF` + Tesseract) to extract plain text (`.txt`) and build a searchable final `.pdf`, and uploads both outputs to a **mirrored Google Drive destination folder** while strictly preserving destination-only and previously synced files.
+A Python pipeline that recursively syncs **Supernote `.note`** files from a Google Drive folder, renders each file locally to an ephemeral temporary PDF (`supernotelib`), uses **Supernote's embedded Real-Time Recognition (RTR) text** when available (falling back per page to **purely local/offline OCR** via `OCRmyPDF` + Tesseract) to extract plain text (`.txt`) and build a searchable final `.pdf`, and uploads both outputs to a **mirrored Google Drive destination folder** while strictly preserving destination-only and previously synced files.
 
 ## Key Behaviors
 
 - **Recursive mirrored sync**: Preserves nested Google Drive folder structures from `source_folder_id` into `destination_folder_id`.
-- **100% local/offline rendering & OCR**: Uses `supernotelib` for `.note` → temporary PDF rendering and `ocrmypdf` + `tesseract-ocr` for searchable PDF generation and `.txt` extraction. No third-party OCR APIs are called.
+- **Hybrid `.note` RTR + 100% local/offline OCR fallback**: Uses `supernotelib` for `.note` → temporary PDF rendering and extracts embedded Supernote Real-Time Recognition text per page (`use_embedded_recognition: true`), overlaying an invisible vector-preserving PDF text layer (`textRenderMode=3`) without rasterization. Pages without embedded recognition text (Standard `.note` files or unrecognized pages) automatically fall back to local `ocrmypdf` + `tesseract-ocr`. No third-party OCR APIs are called.
 - **Ephemeral local intermediates**: Downloaded `.note` files, temporary PDFs, and staged outputs live in per-document temporary directories and are removed automatically after upload or failure.
 - **Destination-only file preservation**: Any files or folders manually placed in the destination Google Drive folder are never deleted or overwritten.
 - **Non-destructive source deletions**: Deleting a `.note` file from source Google Drive leaves its destination `.pdf` and `.txt` intact.

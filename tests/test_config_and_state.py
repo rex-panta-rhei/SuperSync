@@ -53,9 +53,14 @@ def test_pipeline_signature_changes_with_ocr_or_render_settings() -> None:
         source_folder_id="s", destination_folder_id="d", ocr_languages=["eng", "spa"]
     )
     c3 = PipelineConfig(source_folder_id="s", destination_folder_id="d", vectorize=False)
+    c4 = PipelineConfig(
+        source_folder_id="s", destination_folder_id="d", use_embedded_recognition=False
+    )
 
+    assert c1.use_embedded_recognition is True
     assert c1.compute_pipeline_signature() != c2.compute_pipeline_signature()
     assert c1.compute_pipeline_signature() != c3.compute_pipeline_signature()
+    assert c1.compute_pipeline_signature() != c4.compute_pipeline_signature()
 
 
 def test_state_store_publish_orphan_archive_lifecycle(tmp_path: Path) -> None:

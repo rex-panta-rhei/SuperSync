@@ -17,9 +17,11 @@ follow_shortcuts: false
 state_db_path: "~/.local/share/supernote-drive-ocr/state.db"
 # temp_root: null
 
-# Supernote .note -> temporary PDF rendering (via supernotelib)
+# Supernote .note -> temporary PDF rendering & embedded RTR extraction (via supernotelib)
 vectorize: true
 enable_links: false
+# Prefer Supernote's embedded Real-Time Recognition text and fall back to Tesseract OCR per page
+use_embedded_recognition: true
 
 # Local offline OCR (via OCRmyPDF + Tesseract)
 ocr_languages:

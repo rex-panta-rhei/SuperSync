@@ -1,36 +1,262 @@
-"""Local offline OCR engine using OCRmyPDF + Tesseract to build searchable PDFs and plain text."""
+"""Local offline OCR engine with Supernote embedded RTR text overlay and Tesseract fallback."""
 
 from __future__ import annotations
 
+import io
+import re
+import statistics
+import tempfile
+import threading
 from pathlib import Path
 from typing import Protocol
 
 import ocrmypdf
-from pypdf import PdfReader
+from pypdf import PageObject, PdfReader, PdfWriter
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.pdfgen import canvas
 
-from note_pipeline.models import OcrResult
+from note_pipeline.models import OcrResult, PageRecognition, RecognizedWord
+
+_FONT_LOCK = threading.Lock()
+_OVERLAY_FONT_NAME: str | None = None
+_OCR_SKIPPED_RE = re.compile(r"^\s*\[OCR skipped on page\(s\)\s+[0-9,\-\s]+\]\s*$")
 
 
 class OcrEngine(Protocol):
-    """Protocol for running OCR on a temporary PDF to produce a searchable PDF and .txt."""
+    """Protocol for producing a searchable PDF and plain-text .txt from a rendered PDF."""
 
     def process(
         self,
         temp_pdf_path: Path,
         output_pdf_path: Path,
         output_txt_path: Path,
+        *,
+        embedded_pages: dict[int, PageRecognition] | None = None,
     ) -> OcrResult: ...
 
 
 def _normalize_plain_text(raw_text: str) -> str:
-    """Normalize OCR sidecar text into clean UTF-8 lines."""
+    """Normalize OCR or embedded recognition text into clean UTF-8 lines."""
     normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n")
     lines = [line.rstrip() for line in normalized.split("\n")]
     return "\n".join(lines).strip() + ("\n" if lines and any(lines) else "")
 
 
+def _get_overlay_font() -> str:
+    """Thread-safely register ReportLab's bundled Unicode TrueType font (Vera)."""
+    global _OVERLAY_FONT_NAME
+    if _OVERLAY_FONT_NAME is not None:
+        return _OVERLAY_FONT_NAME
+    with _FONT_LOCK:
+        if _OVERLAY_FONT_NAME is not None:
+            return _OVERLAY_FONT_NAME
+        try:
+            if "Vera" not in pdfmetrics.getRegisteredFontNames():
+                pdfmetrics.registerFont(TTFont("Vera", "Vera.ttf"))
+            _OVERLAY_FONT_NAME = "Vera"
+        except Exception:
+            _OVERLAY_FONT_NAME = "Helvetica"
+        return _OVERLAY_FONT_NAME
+
+
+def _encode_for_font(text: str, font_name: str) -> str:
+    if font_name == "Helvetica":
+        return text.encode("latin-1", errors="replace").decode("latin-1")
+    return text
+
+
+def _group_words_into_lines(words: list[RecognizedWord]) -> list[list[RecognizedWord]]:
+    """Group positioned words into visual reading lines (top-to-bottom, left-to-right)."""
+    heights = [w.height for w in words if w.height is not None and w.height > 0]
+    line_tol = max(2.0, (statistics.median(heights) * 0.5) if heights else 3.0)
+
+    def _center_y(word: RecognizedWord) -> float:
+        assert word.y is not None and word.height is not None
+        return word.y + word.height * 0.5
+
+    ordered = sorted(words, key=lambda w: (_center_y(w), w.x if w.x is not None else 0.0))
+    lines: list[list[RecognizedWord]] = []
+    line_centers: list[float] = []
+
+    for word in ordered:
+        cy = _center_y(word)
+        if lines and abs(cy - line_centers[-1]) <= line_tol:
+            lines[-1].append(word)
+            line_centers[-1] = sum(_center_y(w) for w in lines[-1]) / len(lines[-1])
+        else:
+            lines.append([word])
+            line_centers.append(cy)
+
+    for line in lines:
+        line.sort(key=lambda w: w.x if w.x is not None else 0.0)
+    return lines
+
+
+def _build_invisible_text_overlay(
+    page_rec: PageRecognition,
+    page_width: float,
+    page_height: float,
+    *,
+    origin_x: float = 0.0,
+    origin_y: float = 0.0,
+) -> PageObject:
+    """Create a single-page PDF containing invisible (textRenderMode=3) embedded text."""
+    font_name = _get_overlay_font()
+    buf = io.BytesIO()
+    cvs = canvas.Canvas(buf, pagesize=(page_width, page_height))
+    if origin_x != 0.0 or origin_y != 0.0:
+        cvs.translate(origin_x, origin_y)
+
+    boxed_words = [
+        w
+        for w in page_rec.words
+        if w.text.strip()
+        and w.x is not None
+        and w.y is not None
+        and w.width is not None
+        and w.height is not None
+    ]
+
+    if boxed_words:
+        coord_w = (
+            page_rec.coord_width
+            if page_rec.coord_width and page_rec.coord_width > 0
+            else 157.8
+        )
+        coord_h = (
+            page_rec.coord_height
+            if page_rec.coord_height and page_rec.coord_height > 0
+            else 210.4
+        )
+        max_x = max((w.x or 0.0) + max(w.width or 0.0, 0.0) for w in boxed_words)
+        max_y = max((w.y or 0.0) + max(w.height or 0.0, 0.0) for w in boxed_words)
+        coord_w = max(coord_w, max_x, 1.0)
+        coord_h = max(coord_h, max_y, 1.0)
+
+        scale_x = page_width / coord_w
+        scale_y = page_height / coord_h
+
+        for line in _group_words_into_lines(boxed_words):
+            for idx_in_line, word in enumerate(line):
+                assert (
+                    word.x is not None
+                    and word.y is not None
+                    and word.width is not None
+                    and word.height is not None
+                )
+                draw_word = _encode_for_font(word.text.strip(), font_name)
+                if not draw_word:
+                    continue
+                box_w = max(word.width * scale_x, 0.0)
+                box_h = max(word.height * scale_y, 4.0)
+                font_size = max(4.0, min(box_h * 0.85, 72.0))
+                pdf_x = max(0.0, min(word.x * scale_x, max(page_width - 1.0, 0.0)))
+                raw_pdf_y = page_height - (word.y + word.height) * scale_y
+                pdf_y = max(0.0, min(raw_pdf_y, max(page_height - 1.0, 0.0)))
+
+                text_obj = cvs.beginText()
+                text_obj.setTextRenderMode(3)
+                text_obj.setFont(font_name, font_size)
+                text_obj.setTextOrigin(pdf_x, pdf_y)
+
+                if box_w > 0.0:
+                    raw_w = pdfmetrics.stringWidth(draw_word, font_name, font_size)
+                    if raw_w > 0.0:
+                        horiz_scale = max(10.0, min((box_w / raw_w) * 100.0, 400.0))
+                        text_obj.setHorizScale(horiz_scale)
+
+                suffix = " " if idx_in_line < len(line) - 1 else ""
+                text_obj.textOut(draw_word + suffix)
+                cvs.drawText(text_obj)
+    else:
+        raw_lines = [line.strip() for line in page_rec.text.splitlines() if line.strip()]
+        if raw_lines:
+            margin = min(36.0, page_width * 0.05, page_height * 0.05)
+            usable_w = max(page_width - 2.0 * margin, 36.0)
+            usable_h = max(page_height - 2.0 * margin, 12.0)
+            line_step = min(16.0, usable_h / max(len(raw_lines), 1))
+            font_size = max(4.0, min(line_step * 0.8, 12.0))
+
+            for line_idx, raw_line in enumerate(raw_lines):
+                draw_line = _encode_for_font(raw_line, font_name)
+                pdf_y = max(margin, page_height - margin - (line_idx + 1) * line_step)
+                text_obj = cvs.beginText()
+                text_obj.setTextRenderMode(3)
+                text_obj.setFont(font_name, font_size)
+                text_obj.setTextOrigin(margin, pdf_y)
+
+                raw_w = pdfmetrics.stringWidth(draw_line, font_name, font_size)
+                if raw_w > usable_w and raw_w > 0.0:
+                    text_obj.setHorizScale(max(10.0, (usable_w / raw_w) * 100.0))
+
+                text_obj.textOut(draw_line)
+                cvs.drawText(text_obj)
+
+    cvs.showPage()
+    cvs.save()
+    buf.seek(0)
+    return PdfReader(buf).pages[0]
+
+
+def _apply_embedded_overlays(
+    temp_pdf_path: Path,
+    output_pdf_path: Path,
+    embedded: dict[int, PageRecognition],
+) -> None:
+    """Merge invisible ReportLab text layers onto rendered PDF pages via pypdf."""
+    writer = PdfWriter(clone_from=str(temp_pdf_path))
+    for page_idx, page_rec in sorted(embedded.items()):
+        page = writer.pages[page_idx]
+        width = float(page.mediabox.width)
+        height = float(page.mediabox.height)
+        origin_x = float(page.mediabox.left)
+        origin_y = float(page.mediabox.bottom)
+        overlay = _build_invisible_text_overlay(
+            page_rec,
+            width,
+            height,
+            origin_x=origin_x,
+            origin_y=origin_y,
+        )
+        page.merge_page(overlay)
+
+    output_pdf_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_pdf_path.open("wb") as fh:
+        writer.write(fh)
+
+
+def _extract_fallback_page_texts(
+    sidecar_path: Path,
+    fallback_indices: list[int],
+    out_reader: PdfReader,
+) -> dict[int, str]:
+    """Extract per-page Tesseract fallback text for mixed-notebook OCRmyPDF runs."""
+    result: dict[int, str] = {}
+    non_skipped_chunks: list[str] | None = None
+
+    if sidecar_path.exists():
+        raw_sidecar = sidecar_path.read_text(encoding="utf-8", errors="replace")
+        chunks = raw_sidecar.split("\f")
+        filtered = [chunk for chunk in chunks if not _OCR_SKIPPED_RE.match(chunk)]
+        if filtered and filtered[-1] == "" and len(filtered) == len(fallback_indices) + 1:
+            filtered.pop()
+        if len(filtered) == len(fallback_indices):
+            non_skipped_chunks = filtered
+
+    for pos, page_idx in enumerate(fallback_indices):
+        pdf_text = out_reader.pages[page_idx].extract_text() or ""
+        if non_skipped_chunks is not None:
+            candidate = non_skipped_chunks[pos]
+            result[page_idx] = candidate if candidate.strip() else pdf_text
+        else:
+            result[page_idx] = pdf_text
+
+    return result
+
+
 class OcrMyPdfEngine:
-    """Purely local/offline OCR engine powered by OCRmyPDF and Tesseract."""
+    """Purely local/offline OCR engine with Supernote embedded RTR overlay + Tesseract fallback."""
 
     def __init__(
         self,
@@ -52,6 +278,8 @@ class OcrMyPdfEngine:
         temp_pdf_path: Path,
         output_pdf_path: Path,
         output_txt_path: Path,
+        *,
+        embedded_pages: dict[int, PageRecognition] | None = None,
     ) -> OcrResult:
         if not temp_pdf_path.exists():
             raise FileNotFoundError(f"Temporary PDF not found: {temp_pdf_path}")
@@ -64,6 +292,33 @@ class OcrMyPdfEngine:
         output_pdf_path.parent.mkdir(parents=True, exist_ok=True)
         output_txt_path.parent.mkdir(parents=True, exist_ok=True)
 
+        valid_embedded: dict[int, PageRecognition] = {
+            idx: rec
+            for idx, rec in (embedded_pages or {}).items()
+            if 0 <= idx < expected_pages and rec.text.strip()
+        }
+
+        if not valid_embedded:
+            return self._process_full_ocr(
+                temp_pdf_path, output_pdf_path, output_txt_path, expected_pages
+            )
+
+        if len(valid_embedded) == expected_pages:
+            return self._process_all_embedded(
+                temp_pdf_path, output_pdf_path, output_txt_path, expected_pages, valid_embedded
+            )
+
+        return self._process_mixed_hybrid(
+            temp_pdf_path, output_pdf_path, output_txt_path, expected_pages, valid_embedded
+        )
+
+    def _process_full_ocr(
+        self,
+        temp_pdf_path: Path,
+        output_pdf_path: Path,
+        output_txt_path: Path,
+        expected_pages: int,
+    ) -> OcrResult:
         ocrmypdf.ocr(
             temp_pdf_path,
             output_pdf_path,
@@ -77,7 +332,6 @@ class OcrMyPdfEngine:
             progress_bar=False,
         )
 
-        # Verify resulting searchable PDF structure and page count
         out_reader = PdfReader(str(output_pdf_path))
         out_pages = len(out_reader.pages)
         if out_pages != expected_pages:
@@ -85,7 +339,6 @@ class OcrMyPdfEngine:
                 f"Searchable PDF page count mismatch: expected {expected_pages}, got {out_pages}"
             )
 
-        # Verify embedded text layer is readable via pypdf
         extracted_pages = [(page.extract_text() or "") for page in out_reader.pages]
 
         if output_txt_path.exists():
@@ -101,4 +354,107 @@ class OcrMyPdfEngine:
             txt_path=output_txt_path,
             page_count=out_pages,
             extracted_chars=len(cleaned_text.strip()),
+            embedded_text_pages=0,
+            ocr_fallback_pages=out_pages,
+        )
+
+    def _process_all_embedded(
+        self,
+        temp_pdf_path: Path,
+        output_pdf_path: Path,
+        output_txt_path: Path,
+        expected_pages: int,
+        embedded: dict[int, PageRecognition],
+    ) -> OcrResult:
+        _apply_embedded_overlays(temp_pdf_path, output_pdf_path, embedded)
+
+        out_reader = PdfReader(str(output_pdf_path))
+        out_pages = len(out_reader.pages)
+        if out_pages != expected_pages:
+            raise RuntimeError(
+                f"Searchable PDF page count mismatch: expected {expected_pages}, got {out_pages}"
+            )
+
+        # Verify embedded text layers are readable via pypdf
+        _ = [(page.extract_text() or "") for page in out_reader.pages]
+
+        page_texts = [
+            _normalize_plain_text(embedded[idx].text).strip()
+            for idx in range(expected_pages)
+            if embedded[idx].text.strip()
+        ]
+        cleaned_text = _normalize_plain_text("\n\n".join(page_texts))
+        output_txt_path.write_text(cleaned_text, encoding="utf-8")
+
+        return OcrResult(
+            pdf_path=output_pdf_path,
+            txt_path=output_txt_path,
+            page_count=out_pages,
+            extracted_chars=len(cleaned_text.strip()),
+            embedded_text_pages=out_pages,
+            ocr_fallback_pages=0,
+        )
+
+    def _process_mixed_hybrid(
+        self,
+        temp_pdf_path: Path,
+        output_pdf_path: Path,
+        output_txt_path: Path,
+        expected_pages: int,
+        embedded: dict[int, PageRecognition],
+    ) -> OcrResult:
+        fallback_indices = [idx for idx in range(expected_pages) if idx not in embedded]
+
+        with tempfile.TemporaryDirectory(
+            prefix="sn_hybrid_", dir=str(output_pdf_path.parent)
+        ) as work_str:
+            work_dir = Path(work_str)
+            overlaid_pdf = work_dir / "overlaid.pdf"
+            sidecar_tmp = work_dir / "sidecar.txt"
+
+            _apply_embedded_overlays(temp_pdf_path, overlaid_pdf, embedded)
+
+            ocrmypdf.ocr(
+                overlaid_pdf,
+                output_pdf_path,
+                sidecar=sidecar_tmp,
+                language=self.languages,
+                skip_text=True,
+                force_ocr=False,
+                deskew=self.deskew,
+                optimize=self.optimize,
+                jobs=self.jobs,
+                output_type="pdf",
+                progress_bar=False,
+            )
+
+            out_reader = PdfReader(str(output_pdf_path))
+            out_pages = len(out_reader.pages)
+            if out_pages != expected_pages:
+                raise RuntimeError(
+                    f"Searchable PDF page count mismatch: expected {expected_pages}, "
+                    f"got {out_pages}"
+                )
+
+            fallback_texts = _extract_fallback_page_texts(
+                sidecar_tmp, fallback_indices, out_reader
+            )
+
+        ordered_parts: list[str] = []
+        for idx in range(expected_pages):
+            raw_page_text = embedded[idx].text if idx in embedded else fallback_texts.get(idx, "")
+            normalized_page = _normalize_plain_text(raw_page_text).strip()
+            if normalized_page:
+                ordered_parts.append(normalized_page)
+
+        cleaned_text = _normalize_plain_text("\n\n".join(ordered_parts))
+        output_txt_path.write_text(cleaned_text, encoding="utf-8")
+
+        return OcrResult(
+            pdf_path=output_pdf_path,
+            txt_path=output_txt_path,
+            page_count=out_pages,
+            extracted_chars=len(cleaned_text.strip()),
+            embedded_text_pages=len(embedded),
+            ocr_fallback_pages=len(fallback_indices),
         )
