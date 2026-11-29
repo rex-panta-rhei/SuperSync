@@ -103,3 +103,123 @@ def test_state_store_publish_orphan_archive_lifecycle(tmp_path: Path) -> None:
             "Agenda_2026-11-27.pdf",
             "Agenda_2026-11-27.txt",
         }
+
+
+def test_resolved_state_db_path_partitions_by_destination_folder(tmp_path: Path) -> None:
+    base_db = tmp_path / "state_root" / "state.db"
+    c_a = PipelineConfig(
+        source_folder_id="src_1", destination_folder_id="dest_folder_A", state_db_path=base_db
+    )
+    c_b = PipelineConfig(
+        source_folder_id="src_1", destination_folder_id="dest_folder_B", state_db_path=base_db
+    )
+    c_unsafe = PipelineConfig(
+        source_folder_id="src_1",
+        destination_folder_id="folder/with spaces:and*chars",
+        state_db_path=base_db,
+    )
+
+    path_a = c_a.resolved_state_db_path()
+    path_b = c_b.resolved_state_db_path()
+    assert path_a == tmp_path / "state_root" / "dest_folder_A" / "state.db"
+    assert path_b == tmp_path / "state_root" / "dest_folder_B" / "state.db"
+    assert path_a != path_b
+
+    # Idempotent if state_db_path is already inside the destination partition
+    c_already = c_a.model_copy(update={"state_db_path": path_a})
+    assert c_already.resolved_state_db_path() == path_a
+
+    # Unsafe folder ID characters are sanitized into a single path segment
+    unsafe_resolved = c_unsafe.resolved_state_db_path()
+    assert unsafe_resolved.parent.parent == tmp_path / "state_root"
+    assert "/" not in unsafe_resolved.parent.name
+    assert unsafe_resolved.name == "state.db"
+
+    # Toggling sync_state_to_dest must NOT invalidate render/OCR pipeline signature
+    c_no_sync = c_a.model_copy(update={"sync_state_to_dest": False})
+    assert c_a.compute_pipeline_signature() == c_no_sync.compute_pipeline_signature()
+
+
+def test_export_snapshot_and_remote_state_pull_push_lifecycle(
+    fake_drive,
+    tmp_path: Path,
+) -> None:
+    import os
+    from datetime import UTC, datetime
+
+    from note_pipeline.state import (
+        REMOTE_STATE_DB_NAME,
+        find_remote_state_db,
+        open_state_store,
+        pull_state_db_from_dest,
+        push_state_db_to_dest,
+    )
+
+    cfg_a = PipelineConfig(
+        source_folder_id="src_root",
+        destination_folder_id="dst_root",
+        state_db_path=tmp_path / "host_a" / "state.db",
+    )
+
+    # 1. Host A writes state in WAL mode and pushes a clean snapshot to dst_root/.state.db
+    with open_state_store(cfg_a, fake_drive) as state_a:
+        assert state_a.db_path == tmp_path / "host_a" / "dst_root" / "state.db"
+        state_a.upsert_drive_file(
+            source_file_id="s1",
+            rel_dir="",
+            stem="Note1",
+            source_name="Note1.note",
+            source_md5="md5_1",
+            source_modified="2026-11-27T10:00:00Z",
+            pipeline_signature="sig1",
+            status=DriveFileStatus.ACTIVE.value,
+        )
+        uploaded = push_state_db_to_dest(fake_drive, state_a, "dst_root")
+        assert uploaded.name == REMOTE_STATE_DB_NAME
+        assert uploaded.app_properties["managed_by"] == "note_ocr_pipeline"
+        assert uploaded.app_properties["output_kind"] == "state_db"
+
+        # Subsequent push updates the existing remote file in place (same file_id)
+        state_a.upsert_drive_file(
+            source_file_id="s2",
+            rel_dir="",
+            stem="Note2",
+            source_name="Note2.note",
+            source_md5="md5_2",
+            source_modified="2026-11-27T11:00:00Z",
+            pipeline_signature="sig1",
+            status=DriveFileStatus.ACTIVE.value,
+        )
+        updated = push_state_db_to_dest(fake_drive, state_a, "dst_root")
+        assert updated.file_id == uploaded.file_id
+
+    # 2. Fresh Host B bootstraps local partitioned state.db from remote .state.db
+    cfg_b = PipelineConfig(
+        source_folder_id="src_root",
+        destination_folder_id="dst_root",
+        state_db_path=tmp_path / "host_b" / "state.db",
+    )
+    local_b = cfg_b.resolved_state_db_path()
+    assert not local_b.exists()
+
+    with open_state_store(cfg_b, fake_drive) as state_b:
+        assert local_b.exists()
+        assert state_b.get_drive_file("s1") is not None
+        assert state_b.get_drive_file("s2") is not None
+
+    # 3. Host B does NOT pull an older remote copy over a newer local state
+    remote_item = find_remote_state_db(fake_drive, "dst_root")
+    assert remote_item is not None
+    newer_ts = datetime(2026, 12, 1, 0, 0, tzinfo=UTC).timestamp()
+    os.utime(local_b, (newer_ts, newer_ts))
+    assert pull_state_db_from_dest(fake_drive, "dst_root", local_b) is False
+
+    # 4. Corrupt remote .state.db is rejected without clobbering existing local DB
+    fake_drive.modify_file_bytes(
+        remote_item.file_id,
+        b"NOT_A_SQLITE_FILE",
+        modified_time="2027-01-01T00:00:00Z",
+    )
+    assert pull_state_db_from_dest(fake_drive, "dst_root", local_b) is False
+    with StateStore(local_b) as state_b_check:
+        assert state_b_check.get_drive_file("s1") is not None

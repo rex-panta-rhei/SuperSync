@@ -22,7 +22,11 @@ from note_pipeline.models import (
 from note_pipeline.ocr import OcrEngine, OcrMyPdfEngine
 from note_pipeline.render import NoteRenderer, SupernoteRenderer
 from note_pipeline.source_sync import plan_sync_actions, scan_source_notes
-from note_pipeline.state import StateStore
+from note_pipeline.state import (
+    StateStore,
+    find_remote_state_db,
+    push_state_db_to_dest,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -160,6 +164,27 @@ class NoteSyncPipeline:
 
         summary.outcomes.sort(key=lambda o: o.path)
         self.state.finish_sync_run(summary)
+
+        if self.config.sync_state_to_dest:
+            has_file_changes = (
+                summary.processed
+                + summary.recreated
+                + summary.moved
+                + summary.orphaned
+                + summary.archived_collisions
+                + summary.conflicts
+                + summary.failed
+            ) > 0
+            existing_remote = find_remote_state_db(self.drive, self.config.destination_folder_id)
+            if has_file_changes or existing_remote is None:
+                push_state_db_to_dest(
+                    self.drive,
+                    self.state,
+                    self.config.destination_folder_id,
+                    existing_remote=existing_remote,
+                    temp_root=self.config.temp_root,
+                )
+
         return summary
 
     def _tally_outcome(self, summary: RunSummary, outcome: FileOutcome) -> None:

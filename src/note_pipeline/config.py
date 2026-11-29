@@ -4,12 +4,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import yaml
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+
+def _sanitize_folder_id_segment(folder_id: str) -> str:
+    """Convert a Google Drive folder ID into a safe single directory name."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", folder_id.strip())
+    if cleaned in {"", ".", ".."}:
+        return hashlib.sha256(folder_id.encode("utf-8")).hexdigest()[:16]
+    return cleaned
 
 
 class PipelineConfig(BaseSettings):
@@ -34,6 +43,7 @@ class PipelineConfig(BaseSettings):
 
     # Local persistent state & ephemeral temp root
     state_db_path: Path = Path("~/.local/share/supernote-drive-ocr/state.db")
+    sync_state_to_dest: bool = True
     temp_root: Path | None = None
 
     # Supernote rendering & embedded recognition options
@@ -96,6 +106,18 @@ class PipelineConfig(BaseSettings):
                 "allow_same_source_and_dest is explicitly set to true"
             )
         return self
+
+    def resolved_state_db_path(self) -> Path:
+        """Return the local SQLite path partitioned under destination_folder_id.
+
+        Example:
+            ~/.local/share/supernote-drive-ocr/state.db
+            -> ~/.local/share/supernote-drive-ocr/<destination_folder_id>/state.db
+        """
+        partition = _sanitize_folder_id_segment(self.destination_folder_id)
+        if self.state_db_path.parent.name == partition:
+            return self.state_db_path
+        return self.state_db_path.parent / partition / self.state_db_path.name
 
     def compute_pipeline_signature(self) -> str:
         """Compute a deterministic signature of rendering + OCR settings.

@@ -11,6 +11,7 @@ A Python pipeline that recursively syncs **Supernote `.note`** files from a Goog
 - **Non-destructive source deletions**: Deleting a `.note` file from source Google Drive leaves its destination `.pdf` and `.txt` intact.
 - **Recreate on source modification**: Editing a `.note` file in source re-renders, re-OCRs, and refreshes its destination `.pdf` and `.txt`.
 - **Date-postfix collision archiving**: If a `.note` file is deleted from source and later recreated at the same path, the preserved destination `.pdf` and `.txt` are renamed in place with a synchronized date postfix (e.g. `Meeting_2026-11-27.pdf` and `Meeting_2026-11-27.txt`, with `_2`, `_3`, ... tie-breakers for same-day repeats) so the newly synced file takes the canonical `Meeting.pdf` and `Meeting.txt` names.
+- **Destination-partitioned state with Drive backup**: Local SQLite state is partitioned per `destination_folder_id` (e.g. `~/.local/share/supernote-drive-ocr/<destination_folder_id>/state.db`), and the latest WAL-consistent snapshot is synced as `.state.db` in the root of `destination_folder_id` (`sync_state_to_dest: true`) for seamless multi-machine sync and fresh-host recovery. No-op runs skip re-uploading when `.state.db` already exists remotely.
 
 ## System Prerequisites
 
