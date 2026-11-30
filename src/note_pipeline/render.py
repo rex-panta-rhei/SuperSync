@@ -250,6 +250,53 @@ def _extract_embedded_pages(notebook: Any, total_pages: int) -> dict[int, PageRe
     return embedded
 
 
+def _render_strokes_only_images(
+    notebook: Any,
+    page_indices: list[int],
+    out_dir: Path,
+) -> dict[int, Path]:
+    """Render handwriting-only PNGs with BGLAYER hidden onto a plain white background."""
+    if not page_indices:
+        return {}
+
+    img_converter_cls = getattr(getattr(sn, "converter", None), "ImageConverter", None)
+    visibility_enum = getattr(getattr(sn, "converter", None), "VisibilityOverlay", None)
+    if img_converter_cls is None or visibility_enum is None:
+        return {}
+
+    try:
+        from PIL import Image
+
+        img_converter = img_converter_cls(notebook)
+        overlay = {"BGLAYER": visibility_enum.INVISIBLE}
+    except Exception:
+        logger.debug("Could not initialize supernotelib ImageConverter", exc_info=True)
+        return {}
+
+    rendered: dict[int, Path] = {}
+    for page_idx in page_indices:
+        try:
+            img = img_converter.convert(page_idx, visibility_overlay=overlay)
+            if img is None:
+                continue
+            if "A" in img.getbands():
+                bg = Image.new("RGB", img.size, "white")
+                bg.paste(img, mask=img.getchannel("A"))
+                final_img = bg
+            else:
+                final_img = img.convert("RGB")
+            out_path = out_dir / f"strokes_p{page_idx:04d}.png"
+            final_img.save(str(out_path), format="PNG")
+            rendered[page_idx] = out_path
+        except Exception:
+            logger.debug(
+                "Could not render strokes-only image for page %d; falling back to standard OCR",
+                page_idx,
+                exc_info=True,
+            )
+    return rendered
+
+
 class NoteRenderer(Protocol):
     """Protocol for converting a .note file into a temporary PDF."""
 
@@ -265,10 +312,12 @@ class SupernoteRenderer:
         vectorize: bool = True,
         enable_links: bool = False,
         use_embedded_recognition: bool = True,
+        strip_background_for_ocr: bool = False,
     ) -> None:
         self.vectorize = vectorize
         self.enable_links = enable_links
         self.use_embedded_recognition = use_embedded_recognition
+        self.strip_background_for_ocr = strip_background_for_ocr
 
     def render_to_pdf(self, note_path: Path, temp_pdf_path: Path) -> RenderResult:
         if not note_path.exists():
@@ -296,12 +345,21 @@ class SupernoteRenderer:
         if page_count <= 0:
             raise ValueError(f"Rendered temporary PDF has 0 pages for {note_path.name}")
 
+        effective_pages = min(total_pages, page_count)
         embedded_pages: dict[int, PageRecognition] = {}
         if self.use_embedded_recognition:
-            embedded_pages = _extract_embedded_pages(notebook, min(total_pages, page_count))
+            embedded_pages = _extract_embedded_pages(notebook, effective_pages)
+
+        strokes_only_images: dict[int, Path] = {}
+        if self.strip_background_for_ocr:
+            fallback_indices = [idx for idx in range(effective_pages) if idx not in embedded_pages]
+            strokes_only_images = _render_strokes_only_images(
+                notebook, fallback_indices, temp_pdf_path.parent
+            )
 
         return RenderResult(
             temp_pdf_path=temp_pdf_path,
             page_count=page_count,
             embedded_pages=embedded_pages,
+            strokes_only_images=strokes_only_images,
         )

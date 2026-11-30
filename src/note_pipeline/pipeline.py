@@ -51,6 +51,7 @@ class NoteSyncPipeline:
             vectorize=config.vectorize,
             enable_links=config.enable_links,
             use_embedded_recognition=config.use_embedded_recognition,
+            strip_background_for_ocr=config.ocr_strip_background,
         )
         self.ocr_engine: OcrEngine = ocr_engine or OcrMyPdfEngine(
             languages=config.ocr_languages,
@@ -58,6 +59,8 @@ class NoteSyncPipeline:
             deskew=config.ocr_deskew,
             optimize=config.ocr_optimize,
             jobs=config.ocr_jobs,
+            pagesegmode=config.ocr_pagesegmode,
+            oversample=config.ocr_oversample,
         )
         self.publisher = DestinationPublisher(
             drive=drive,
@@ -268,19 +271,18 @@ class NoteSyncPipeline:
                 render_result = self.renderer.render_to_pdf(local_note, temp_pdf)
 
                 # 3. Build searchable PDF + plain text .txt (embedded RTR overlay + OCR fallback)
+                ocr_kwargs: dict[str, object] = {}
                 if self.config.use_embedded_recognition and render_result.embedded_pages:
-                    ocr_result = self.ocr_engine.process(
-                        render_result.temp_pdf_path,
-                        final_pdf,
-                        final_txt,
-                        embedded_pages=render_result.embedded_pages,
-                    )
-                else:
-                    ocr_result = self.ocr_engine.process(
-                        render_result.temp_pdf_path,
-                        final_pdf,
-                        final_txt,
-                    )
+                    ocr_kwargs["embedded_pages"] = render_result.embedded_pages
+                if self.config.ocr_strip_background and render_result.strokes_only_images:
+                    ocr_kwargs["strokes_only_images"] = render_result.strokes_only_images
+
+                ocr_result = self.ocr_engine.process(
+                    render_result.temp_pdf_path,
+                    final_pdf,
+                    final_txt,
+                    **ocr_kwargs,  # type: ignore[arg-type]
+                )
 
                 # 4. Upload/recreate outputs in mirrored destination Google Drive
                 pub = self.publisher.publish_outputs(

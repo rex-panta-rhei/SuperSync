@@ -158,6 +158,7 @@ class RenderResult:
     temp_pdf_path: Path
     page_count: int
     embedded_pages: dict[int, PageRecognition] = field(default_factory=dict)
+    strokes_only_images: dict[int, Path] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

@@ -423,3 +423,186 @@ def test_hybrid_mixed_notebook_uses_skip_text_and_combines_pages_in_order(
     assert "Action Items" in p1_pdf_txt
     assert "FALLBACK" in p2_pdf_txt
     assert "2026" in p2_pdf_txt
+
+
+def test_default_force_ocr_false_preserves_vectors_and_forwards_psm_and_oversample(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+
+    vec_pdf = tmp_path / "vector_only.pdf"
+    cvs = canvas.Canvas(str(vec_pdf), pagesize=A4)
+    cvs.setLineWidth(2)
+    cvs.line(80, 700, 420, 700)
+    cvs.showPage()
+    cvs.save()
+
+    captured_kwargs: list[dict] = []
+    real_ocr = ocrmypdf.ocr
+
+    def _spy_ocr(*args, **kwargs):
+        captured_kwargs.append(dict(kwargs))
+        return real_ocr(*args, **kwargs)
+
+    monkeypatch.setattr(ocrmypdf, "ocr", _spy_ocr)
+
+    out_pdf = tmp_path / "vector_out.pdf"
+    out_txt = tmp_path / "vector_out.txt"
+    engine = OcrMyPdfEngine(
+        languages=["eng"],
+        pagesegmode=6,
+        oversample=300,
+    )
+    assert engine.force_ocr is False
+    result = engine.process(vec_pdf, out_pdf, out_txt)
+
+    assert result.page_count == 1
+    assert len(captured_kwargs) == 1
+    assert captured_kwargs[0]["force_ocr"] is False
+    assert captured_kwargs[0]["skip_text"] is True
+    assert captured_kwargs[0]["tesseract_pagesegmode"] == 6
+    assert captured_kwargs[0]["oversample"] == 300
+
+    # Output vector PDF must NOT have been rasterized into an embedded bitmap image
+    out_reader = PdfReader(str(out_pdf))
+    assert len(out_reader.pages) == 1
+    assert len(out_reader.pages[0].images) == 0
+
+
+def test_supernote_renderer_strips_background_only_for_non_rtr_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import supernotelib as sn
+    from PIL import Image
+
+    sample_pdf = tmp_path / "two_pages.pdf"
+    _make_multipage_image_pdf([["P0"], ["P1"]], sample_pdf)
+    pdf_bytes = sample_pdf.read_bytes()
+
+    note_file = tmp_path / "MixedBg.note"
+    note_file.write_bytes(b"SN_NOTE")
+
+    jiix_p0 = _encode_jiix(
+        {
+            "type": "Text",
+            "elements": [{"type": "Text", "label": "Embedded page zero"}],
+        }
+    )
+
+    page0 = MagicMock()
+    page0.get_recogn_status.return_value = sn.fileformat.Page.RECOGNSTATUS_DONE
+    page0.get_recogn_text.return_value = jiix_p0
+    page0.get_orientation.return_value = sn.fileformat.Page.ORIENTATION_VERTICAL
+
+    page1 = MagicMock()
+    page1.get_recogn_status.return_value = sn.fileformat.Page.RECOGNSTATUS_NONE
+    page1.get_recogn_text.return_value = None
+    page1.get_orientation.return_value = sn.fileformat.Page.ORIENTATION_VERTICAL
+
+    pages = [page0, page1]
+    fake_notebook = MagicMock()
+    fake_notebook.is_realtime_recognition.return_value = True
+    fake_notebook.get_total_pages.return_value = 2
+    fake_notebook.get_page.side_effect = lambda idx: pages[idx]
+    fake_notebook.get_metadata.return_value = MagicMock(header={})
+
+    fake_pdf_converter = MagicMock()
+    fake_pdf_converter.convert.return_value = pdf_bytes
+
+    # Transparent RGBA strokes image returned by ImageConverter when BGLAYER is INVISIBLE
+    transparent_img = Image.new("RGBA", (200, 100), (0, 0, 0, 0))
+    transparent_img.putpixel((10, 10), (0, 0, 0, 255))
+
+    img_convert_calls: list[tuple[int, dict | None]] = []
+
+    class _FakeImgConverter:
+        def __init__(self, nb):
+            pass
+
+        def convert(self, page_num: int, visibility_overlay=None):
+            img_convert_calls.append((page_num, visibility_overlay))
+            return transparent_img
+
+    monkeypatch.setattr(sn, "load_notebook", lambda path: fake_notebook)
+    monkeypatch.setattr(sn.converter, "PdfConverter", lambda nb: fake_pdf_converter)
+    monkeypatch.setattr(sn.converter, "ImageConverter", _FakeImgConverter)
+
+    renderer = SupernoteRenderer(
+        use_embedded_recognition=True,
+        strip_background_for_ocr=True,
+    )
+    res = renderer.render_to_pdf(note_file, tmp_path / "rendered.pdf")
+
+    assert set(res.embedded_pages.keys()) == {0}
+    assert set(res.strokes_only_images.keys()) == {1}
+    assert len(img_convert_calls) == 1
+    assert img_convert_calls[0][0] == 1
+    assert img_convert_calls[0][1] == {"BGLAYER": sn.converter.VisibilityOverlay.INVISIBLE}
+
+    saved = Image.open(res.strokes_only_images[1])
+    assert saved.mode == "RGB"
+    # Transparent pixel became solid white; ink pixel stayed black
+    assert saved.getpixel((0, 0)) == (255, 255, 255)
+    assert saved.getpixel((10, 10)) == (0, 0, 0)
+
+
+def test_strokes_only_tesseract_tsv_overlay_preserves_vectors_and_extracts_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PIL import Image, ImageDraw, ImageFont
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+
+    # Build a 2-page vector PDF (zero embedded images)
+    vec_pdf = tmp_path / "two_page_vec.pdf"
+    cvs = canvas.Canvas(str(vec_pdf), pagesize=A4)
+    cvs.line(50, 700, 500, 700)
+    cvs.showPage()
+    cvs.line(50, 650, 500, 650)
+    cvs.showPage()
+    cvs.save()
+
+    # Build a clean strokes-only PNG for page 1
+    strokes_png = tmp_path / "strokes_p0001.png"
+    img = Image.new("RGB", (1200, 500), "white")
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 56)
+    draw.text((80, 120), "CLEAN STROKES 2026", fill="black", font=font)
+    img.save(strokes_png)
+
+    def _forbid_ocrmypdf(*args, **kwargs):
+        raise AssertionError("ocrmypdf.ocr should not be called when all pages are handled")
+
+    monkeypatch.setattr(ocrmypdf, "ocr", _forbid_ocrmypdf)
+
+    out_pdf = tmp_path / "final.pdf"
+    out_txt = tmp_path / "final.txt"
+    engine = OcrMyPdfEngine(languages=["eng"], pagesegmode=6, oversample=300)
+    result = engine.process(
+        vec_pdf,
+        out_pdf,
+        out_txt,
+        embedded_pages={0: PageRecognition(page_index=0, text="RTR Page One")},
+        strokes_only_images={1: strokes_png},
+    )
+
+    assert result.page_count == 2
+    assert result.embedded_text_pages == 1
+    assert result.ocr_fallback_pages == 1
+
+    txt = out_txt.read_text(encoding="utf-8")
+    assert "RTR Page One" in txt
+    assert "CLEAN" in txt.upper()
+    assert "2026" in txt
+    assert txt.index("RTR Page One") < txt.upper().index("CLEAN")
+
+    reader = PdfReader(str(out_pdf))
+    assert len(reader.pages) == 2
+    assert len(reader.pages[0].images) == 0
+    assert len(reader.pages[1].images) == 0
+    assert "RTR Page One" in (reader.pages[0].extract_text() or "")
+    p1_text = (reader.pages[1].extract_text() or "").upper()
+    assert "CLEAN" in p1_text
+    assert "2026" in p1_text
+    assert b"3 Tr" in reader.pages[1].get_contents().get_data()
