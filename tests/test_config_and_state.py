@@ -56,11 +56,27 @@ def test_pipeline_signature_changes_with_ocr_or_render_settings() -> None:
     c4 = PipelineConfig(
         source_folder_id="s", destination_folder_id="d", use_embedded_recognition=False
     )
+    c5 = PipelineConfig(source_folder_id="s", destination_folder_id="d", ocr_force=True)
+    c6 = PipelineConfig(source_folder_id="s", destination_folder_id="d", ocr_pagesegmode=6)
+    c7 = PipelineConfig(source_folder_id="s", destination_folder_id="d", ocr_oversample=300)
+    c8 = PipelineConfig(
+        source_folder_id="s", destination_folder_id="d", ocr_strip_background=True
+    )
 
     assert c1.use_embedded_recognition is True
-    assert c1.compute_pipeline_signature() != c2.compute_pipeline_signature()
-    assert c1.compute_pipeline_signature() != c3.compute_pipeline_signature()
-    assert c1.compute_pipeline_signature() != c4.compute_pipeline_signature()
+    assert c1.ocr_force is False
+    assert c1.ocr_pagesegmode is None
+    assert c1.ocr_oversample is None
+    assert c1.ocr_strip_background is False
+
+    base_sig = c1.compute_pipeline_signature()
+    for variant in (c2, c3, c4, c5, c6, c7, c8):
+        assert variant.compute_pipeline_signature() != base_sig
+
+    with pytest.raises(ValueError):
+        PipelineConfig(source_folder_id="s", destination_folder_id="d", ocr_pagesegmode=99)
+    with pytest.raises(ValueError):
+        PipelineConfig(source_folder_id="s", destination_folder_id="d", ocr_oversample=10)
 
 
 def test_state_store_publish_orphan_archive_lifecycle(tmp_path: Path) -> None:

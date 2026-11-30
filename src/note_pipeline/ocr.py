@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import csv
 import io
 import re
 import statistics
+import subprocess
 import tempfile
 import threading
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 import ocrmypdf
 from pypdf import PageObject, PdfReader, PdfWriter
@@ -33,6 +35,7 @@ class OcrEngine(Protocol):
         output_txt_path: Path,
         *,
         embedded_pages: dict[int, PageRecognition] | None = None,
+        strokes_only_images: dict[int, Path] | None = None,
     ) -> OcrResult: ...
 
 
@@ -255,6 +258,84 @@ def _extract_fallback_page_texts(
     return result
 
 
+def _recognize_strokes_image_with_tesseract(
+    image_path: Path,
+    *,
+    page_index: int,
+    languages: list[str],
+    pagesegmode: int | None = None,
+    oversample: int | None = None,
+) -> PageRecognition:
+    """Run Tesseract TSV directly on a background-stripped strokes-only PNG."""
+    cmd = [
+        "tesseract",
+        str(image_path),
+        "stdout",
+        "-l",
+        "+".join(languages),
+    ]
+    if pagesegmode is not None:
+        cmd.extend(["--psm", str(pagesegmode)])
+    if oversample is not None:
+        cmd.extend(["--dpi", str(oversample)])
+    cmd.append("tsv")
+
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
+
+    coord_w: float | None = None
+    coord_h: float | None = None
+    words: list[RecognizedWord] = []
+    lines_by_key: dict[tuple[str, str, str], list[str]] = {}
+    line_order: list[tuple[str, str, str]] = []
+
+    reader = csv.DictReader(io.StringIO(proc.stdout), delimiter="\t")
+    for row in reader:
+        level = (row.get("level") or "").strip()
+        if level == "1":
+            try:
+                coord_w = float(row["width"])
+                coord_h = float(row["height"])
+            except (KeyError, TypeError, ValueError):
+                pass
+            continue
+
+        if level != "5":
+            continue
+        word_text = (row.get("text") or "").strip()
+        conf = (row.get("conf") or "").strip()
+        if not word_text or conf == "-1":
+            continue
+
+        try:
+            x = float(row["left"])
+            y = float(row["top"])
+            w = float(row["width"])
+            h = float(row["height"])
+        except (KeyError, TypeError, ValueError):
+            x = y = w = h = None
+
+        words.append(RecognizedWord(text=word_text, x=x, y=y, width=w, height=h))
+
+        line_key = (
+            row.get("block_num") or "0",
+            row.get("par_num") or "0",
+            row.get("line_num") or "0",
+        )
+        if line_key not in lines_by_key:
+            lines_by_key[line_key] = []
+            line_order.append(line_key)
+        lines_by_key[line_key].append(word_text)
+
+    page_text = "\n".join(" ".join(lines_by_key[key]) for key in line_order).strip()
+    return PageRecognition(
+        page_index=page_index,
+        text=page_text,
+        words=tuple(words),
+        coord_width=coord_w,
+        coord_height=coord_h,
+    )
+
+
 class OcrMyPdfEngine:
     """Purely local/offline OCR engine with Supernote embedded RTR overlay + Tesseract fallback."""
 
@@ -262,16 +343,28 @@ class OcrMyPdfEngine:
         self,
         *,
         languages: list[str] | None = None,
-        force_ocr: bool = True,
+        force_ocr: bool = False,
         deskew: bool = False,
         optimize: int = 1,
         jobs: int = 1,
+        pagesegmode: int | None = None,
+        oversample: int | None = None,
     ) -> None:
         self.languages = languages or ["eng"]
         self.force_ocr = force_ocr
         self.deskew = deskew
         self.optimize = optimize
         self.jobs = jobs
+        self.pagesegmode = pagesegmode
+        self.oversample = oversample
+
+    def _extra_ocrmypdf_kwargs(self) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {}
+        if self.pagesegmode is not None:
+            kwargs["tesseract_pagesegmode"] = self.pagesegmode
+        if self.oversample is not None:
+            kwargs["oversample"] = self.oversample
+        return kwargs
 
     def process(
         self,
@@ -280,6 +373,7 @@ class OcrMyPdfEngine:
         output_txt_path: Path,
         *,
         embedded_pages: dict[int, PageRecognition] | None = None,
+        strokes_only_images: dict[int, Path] | None = None,
     ) -> OcrResult:
         if not temp_pdf_path.exists():
             raise FileNotFoundError(f"Temporary PDF not found: {temp_pdf_path}")
@@ -298,18 +392,43 @@ class OcrMyPdfEngine:
             if 0 <= idx < expected_pages and rec.text.strip()
         }
 
-        if not valid_embedded:
+        strokes_recognized: dict[int, PageRecognition] = {}
+        for idx, img_path in sorted((strokes_only_images or {}).items()):
+            if 0 <= idx < expected_pages and idx not in valid_embedded and img_path.exists():
+                strokes_recognized[idx] = _recognize_strokes_image_with_tesseract(
+                    img_path,
+                    page_index=idx,
+                    languages=self.languages,
+                    pagesegmode=self.pagesegmode,
+                    oversample=self.oversample,
+                )
+
+        pre_recognized: dict[int, PageRecognition] = {**valid_embedded, **strokes_recognized}
+        embedded_count = len(valid_embedded)
+
+        if not pre_recognized:
             return self._process_full_ocr(
                 temp_pdf_path, output_pdf_path, output_txt_path, expected_pages
             )
 
-        if len(valid_embedded) == expected_pages:
-            return self._process_all_embedded(
-                temp_pdf_path, output_pdf_path, output_txt_path, expected_pages, valid_embedded
+        if len(pre_recognized) == expected_pages:
+            return self._process_all_overlaid(
+                temp_pdf_path,
+                output_pdf_path,
+                output_txt_path,
+                expected_pages,
+                pre_recognized,
+                embedded_count=embedded_count,
+                ocr_fallback_count=len(strokes_recognized),
             )
 
         return self._process_mixed_hybrid(
-            temp_pdf_path, output_pdf_path, output_txt_path, expected_pages, valid_embedded
+            temp_pdf_path,
+            output_pdf_path,
+            output_txt_path,
+            expected_pages,
+            pre_recognized,
+            embedded_count=embedded_count,
         )
 
     def _process_full_ocr(
@@ -325,11 +444,13 @@ class OcrMyPdfEngine:
             sidecar=output_txt_path,
             language=self.languages,
             force_ocr=self.force_ocr,
+            skip_text=not self.force_ocr,
             deskew=self.deskew,
             optimize=self.optimize,
             jobs=self.jobs,
             output_type="pdf",
             progress_bar=False,
+            **self._extra_ocrmypdf_kwargs(),
         )
 
         out_reader = PdfReader(str(output_pdf_path))
@@ -341,8 +462,13 @@ class OcrMyPdfEngine:
 
         extracted_pages = [(page.extract_text() or "") for page in out_reader.pages]
 
+        raw_text = ""
         if output_txt_path.exists():
-            raw_text = output_txt_path.read_text(encoding="utf-8", errors="replace")
+            sidecar_text = output_txt_path.read_text(encoding="utf-8", errors="replace")
+            has_skipped_marker = any(
+                _OCR_SKIPPED_RE.match(chunk) for chunk in sidecar_text.split("\f")
+            )
+            raw_text = "\n\n".join(extracted_pages) if has_skipped_marker else sidecar_text
         else:
             raw_text = "\n\n".join(extracted_pages)
 
@@ -358,15 +484,19 @@ class OcrMyPdfEngine:
             ocr_fallback_pages=out_pages,
         )
 
-    def _process_all_embedded(
+    def _process_all_overlaid(
         self,
         temp_pdf_path: Path,
         output_pdf_path: Path,
         output_txt_path: Path,
         expected_pages: int,
-        embedded: dict[int, PageRecognition],
+        recognized: dict[int, PageRecognition],
+        *,
+        embedded_count: int,
+        ocr_fallback_count: int,
     ) -> OcrResult:
-        _apply_embedded_overlays(temp_pdf_path, output_pdf_path, embedded)
+        non_empty_overlays = {idx: rec for idx, rec in recognized.items() if rec.text.strip()}
+        _apply_embedded_overlays(temp_pdf_path, output_pdf_path, non_empty_overlays)
 
         out_reader = PdfReader(str(output_pdf_path))
         out_pages = len(out_reader.pages)
@@ -379,9 +509,9 @@ class OcrMyPdfEngine:
         _ = [(page.extract_text() or "") for page in out_reader.pages]
 
         page_texts = [
-            _normalize_plain_text(embedded[idx].text).strip()
+            _normalize_plain_text(recognized[idx].text).strip()
             for idx in range(expected_pages)
-            if embedded[idx].text.strip()
+            if recognized[idx].text.strip()
         ]
         cleaned_text = _normalize_plain_text("\n\n".join(page_texts))
         output_txt_path.write_text(cleaned_text, encoding="utf-8")
@@ -391,8 +521,8 @@ class OcrMyPdfEngine:
             txt_path=output_txt_path,
             page_count=out_pages,
             extracted_chars=len(cleaned_text.strip()),
-            embedded_text_pages=out_pages,
-            ocr_fallback_pages=0,
+            embedded_text_pages=embedded_count,
+            ocr_fallback_pages=ocr_fallback_count,
         )
 
     def _process_mixed_hybrid(
@@ -401,9 +531,12 @@ class OcrMyPdfEngine:
         output_pdf_path: Path,
         output_txt_path: Path,
         expected_pages: int,
-        embedded: dict[int, PageRecognition],
+        pre_recognized: dict[int, PageRecognition],
+        *,
+        embedded_count: int,
     ) -> OcrResult:
-        fallback_indices = [idx for idx in range(expected_pages) if idx not in embedded]
+        fallback_indices = [idx for idx in range(expected_pages) if idx not in pre_recognized]
+        non_empty_overlays = {idx: rec for idx, rec in pre_recognized.items() if rec.text.strip()}
 
         with tempfile.TemporaryDirectory(
             prefix="sn_hybrid_", dir=str(output_pdf_path.parent)
@@ -412,7 +545,7 @@ class OcrMyPdfEngine:
             overlaid_pdf = work_dir / "overlaid.pdf"
             sidecar_tmp = work_dir / "sidecar.txt"
 
-            _apply_embedded_overlays(temp_pdf_path, overlaid_pdf, embedded)
+            _apply_embedded_overlays(temp_pdf_path, overlaid_pdf, non_empty_overlays)
 
             ocrmypdf.ocr(
                 overlaid_pdf,
@@ -426,6 +559,7 @@ class OcrMyPdfEngine:
                 jobs=self.jobs,
                 output_type="pdf",
                 progress_bar=False,
+                **self._extra_ocrmypdf_kwargs(),
             )
 
             out_reader = PdfReader(str(output_pdf_path))
@@ -442,7 +576,9 @@ class OcrMyPdfEngine:
 
         ordered_parts: list[str] = []
         for idx in range(expected_pages):
-            raw_page_text = embedded[idx].text if idx in embedded else fallback_texts.get(idx, "")
+            raw_page_text = (
+                pre_recognized[idx].text if idx in pre_recognized else fallback_texts.get(idx, "")
+            )
             normalized_page = _normalize_plain_text(raw_page_text).strip()
             if normalized_page:
                 ordered_parts.append(normalized_page)
@@ -455,6 +591,6 @@ class OcrMyPdfEngine:
             txt_path=output_txt_path,
             page_count=out_pages,
             extracted_chars=len(cleaned_text.strip()),
-            embedded_text_pages=len(embedded),
-            ocr_fallback_pages=len(fallback_indices),
+            embedded_text_pages=embedded_count,
+            ocr_fallback_pages=expected_pages - embedded_count,
         )

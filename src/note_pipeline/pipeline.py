@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import tempfile
+import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -18,6 +19,7 @@ from note_pipeline.models import (
     PlannedAction,
     RunSummary,
     SyncActionKind,
+    SyncProgressEvent,
 )
 from note_pipeline.ocr import OcrEngine, OcrMyPdfEngine
 from note_pipeline.render import NoteRenderer, SupernoteRenderer
@@ -51,6 +53,7 @@ class NoteSyncPipeline:
             vectorize=config.vectorize,
             enable_links=config.enable_links,
             use_embedded_recognition=config.use_embedded_recognition,
+            strip_background_for_ocr=config.ocr_strip_background,
         )
         self.ocr_engine: OcrEngine = ocr_engine or OcrMyPdfEngine(
             languages=config.ocr_languages,
@@ -58,6 +61,8 @@ class NoteSyncPipeline:
             deskew=config.ocr_deskew,
             optimize=config.ocr_optimize,
             jobs=config.ocr_jobs,
+            pagesegmode=config.ocr_pagesegmode,
+            oversample=config.ocr_oversample,
         )
         self.publisher = DestinationPublisher(
             drive=drive,
@@ -66,12 +71,25 @@ class NoteSyncPipeline:
             clock=clock,
         )
 
-    def run(self, *, dry_run: bool = False, force: bool = False) -> RunSummary:
+    def run(
+        self,
+        *,
+        dry_run: bool = False,
+        force: bool = False,
+        on_progress: Callable[[SyncProgressEvent], None] | None = None,
+    ) -> RunSummary:
         """Execute a full incremental sync run."""
         pipeline_sig = self.config.compute_pipeline_signature()
         run_id = self.state.start_sync_run(dry_run=dry_run)
         summary = RunSummary(run_id=run_id, dry_run=dry_run)
+        progress_lock = threading.Lock()
 
+        def _emit(event: SyncProgressEvent) -> None:
+            if on_progress is not None:
+                with progress_lock:
+                    on_progress(event)
+
+        _emit(SyncProgressEvent(stage="scanning"))
         source_notes = scan_source_notes(
             self.drive,
             self.config.source_folder_id,
@@ -107,7 +125,16 @@ class NoteSyncPipeline:
                         detail=action.reason,
                     )
                 )
+            _emit(
+                SyncProgressEvent(
+                    stage="planned",
+                    total=0,
+                    completed=0,
+                    detail=f"dry run: scanned {summary.scanned} notes",
+                )
+            )
             self.state.finish_sync_run(summary)
+            _emit(SyncProgressEvent(stage="done", total=0, completed=0))
             return summary
 
         # 1. Record skipped and source-deleted files first (source deletions NEVER touch Drive!)
@@ -142,25 +169,99 @@ class NoteSyncPipeline:
             else:
                 process_actions.append(action)
 
+        total_work = len(move_actions) + len(process_actions)
+        completed_work = 0
+        _emit(
+            SyncProgressEvent(
+                stage="planned",
+                total=total_work,
+                completed=0,
+                detail=(
+                    f"scanned={summary.scanned}, to_process={total_work}, skipped={summary.skipped}"
+                ),
+            )
+        )
+
         # 2. Execute lightweight Drive-only moves before heavy render/OCR work
         for action in move_actions:
+            _emit(
+                SyncProgressEvent(
+                    stage="file_start",
+                    total=total_work,
+                    completed=completed_work,
+                    path=action.display_path,
+                    action=action.kind,
+                )
+            )
             outcome = self._execute_move(action, pipeline_sig)
             self._tally_outcome(summary, outcome)
+            completed_work += 1
+            _emit(
+                SyncProgressEvent(
+                    stage="file_done",
+                    total=total_work,
+                    completed=completed_work,
+                    path=outcome.path,
+                    action=outcome.action,
+                    status=outcome.status,
+                    detail=outcome.detail,
+                )
+            )
 
         # 3. Execute download -> temp PDF -> offline OCR -> Drive upload with fault isolation
+        def _run_process_with_progress(action: PlannedAction) -> FileOutcome:
+            if on_progress is not None:
+                with progress_lock:
+                    on_progress(
+                        SyncProgressEvent(
+                            stage="file_start",
+                            total=total_work,
+                            completed=completed_work,
+                            path=action.display_path,
+                            action=action.kind,
+                        )
+                    )
+            return self._execute_process(action, pipeline_sig)
+
         if self.config.max_workers <= 1 or len(process_actions) <= 1:
             for action in process_actions:
-                outcome = self._execute_process(action, pipeline_sig)
+                outcome = _run_process_with_progress(action)
                 self._tally_outcome(summary, outcome)
+                completed_work += 1
+                _emit(
+                    SyncProgressEvent(
+                        stage="file_done",
+                        total=total_work,
+                        completed=completed_work,
+                        path=outcome.path,
+                        action=outcome.action,
+                        status=outcome.status,
+                        detail=outcome.detail,
+                    )
+                )
         else:
             with ThreadPoolExecutor(max_workers=self.config.max_workers) as executor:
                 future_map = {
-                    executor.submit(self._execute_process, action, pipeline_sig): action
+                    executor.submit(_run_process_with_progress, action): action
                     for action in process_actions
                 }
                 for future in as_completed(future_map):
                     outcome = future.result()
                     self._tally_outcome(summary, outcome)
+                    with progress_lock:
+                        completed_work += 1
+                        if on_progress is not None:
+                            on_progress(
+                                SyncProgressEvent(
+                                    stage="file_done",
+                                    total=total_work,
+                                    completed=completed_work,
+                                    path=outcome.path,
+                                    action=outcome.action,
+                                    status=outcome.status,
+                                    detail=outcome.detail,
+                                )
+                            )
 
         summary.outcomes.sort(key=lambda o: o.path)
         self.state.finish_sync_run(summary)
@@ -177,6 +278,13 @@ class NoteSyncPipeline:
             ) > 0
             existing_remote = find_remote_state_db(self.drive, self.config.destination_folder_id)
             if has_file_changes or existing_remote is None:
+                _emit(
+                    SyncProgressEvent(
+                        stage="state_sync",
+                        total=total_work,
+                        completed=completed_work,
+                    )
+                )
                 push_state_db_to_dest(
                     self.drive,
                     self.state,
@@ -185,6 +293,7 @@ class NoteSyncPipeline:
                     temp_root=self.config.temp_root,
                 )
 
+        _emit(SyncProgressEvent(stage="done", total=total_work, completed=completed_work))
         return summary
 
     def _tally_outcome(self, summary: RunSummary, outcome: FileOutcome) -> None:
@@ -268,19 +377,18 @@ class NoteSyncPipeline:
                 render_result = self.renderer.render_to_pdf(local_note, temp_pdf)
 
                 # 3. Build searchable PDF + plain text .txt (embedded RTR overlay + OCR fallback)
+                ocr_kwargs: dict[str, object] = {}
                 if self.config.use_embedded_recognition and render_result.embedded_pages:
-                    ocr_result = self.ocr_engine.process(
-                        render_result.temp_pdf_path,
-                        final_pdf,
-                        final_txt,
-                        embedded_pages=render_result.embedded_pages,
-                    )
-                else:
-                    ocr_result = self.ocr_engine.process(
-                        render_result.temp_pdf_path,
-                        final_pdf,
-                        final_txt,
-                    )
+                    ocr_kwargs["embedded_pages"] = render_result.embedded_pages
+                if self.config.ocr_strip_background and render_result.strokes_only_images:
+                    ocr_kwargs["strokes_only_images"] = render_result.strokes_only_images
+
+                ocr_result = self.ocr_engine.process(
+                    render_result.temp_pdf_path,
+                    final_pdf,
+                    final_txt,
+                    **ocr_kwargs,  # type: ignore[arg-type]
+                )
 
                 # 4. Upload/recreate outputs in mirrored destination Google Drive
                 pub = self.publisher.publish_outputs(

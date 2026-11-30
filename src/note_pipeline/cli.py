@@ -8,12 +8,27 @@ from typing import Annotated
 
 import typer
 from rich.console import Console
+from rich.logging import RichHandler
+from rich.markup import escape
+from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
+    Progress,
+    SpinnerColumn,
+    TaskID,
+    TextColumn,
+    TimeElapsedColumn,
+    TimeRemainingColumn,
+)
 from rich.table import Table
 
 from note_pipeline.config import load_config
 from note_pipeline.drive_client import GoogleDriveClient, load_credentials
+from note_pipeline.models import SyncProgressEvent
 from note_pipeline.pipeline import NoteSyncPipeline, verify_destination_state
 from note_pipeline.state import StateStore, open_state_store
+
+logger = logging.getLogger(__name__)
 
 app = typer.Typer(
     name="note-pipeline",
@@ -26,10 +41,136 @@ console = Console()
 
 def _configure_logging(verbose: bool) -> None:
     level = logging.DEBUG if verbose else logging.INFO
-    logging.basicConfig(
-        level=level,
-        format="%(asctime)s %(levelname)-8s %(name)s: %(message)s",
-    )
+    if console.is_terminal:
+        logging.basicConfig(
+            level=level,
+            format="%(name)s: %(message)s",
+            datefmt="[%H:%M:%S]",
+            handlers=[
+                RichHandler(
+                    console=console,
+                    show_path=False,
+                    markup=False,
+                )
+            ],
+            force=True,
+        )
+    else:
+        logging.basicConfig(
+            level=level,
+            format="%(asctime)s %(levelname)-8s %(name)s: %(message)s",
+            force=True,
+        )
+
+
+class _TerminalProgressTracker:
+    """Rich terminal progress bar (with non-TTY log fallback) for NoteSyncPipeline.run()."""
+
+    def __init__(self, target_console: Console) -> None:
+        self._console = target_console
+        self._progress = Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            MofNCompleteColumn(),
+            TimeElapsedColumn(),
+            TimeRemainingColumn(),
+            TextColumn("[dim]{task.fields[current]}[/dim]"),
+            console=target_console,
+            transient=True,
+            disable=not target_console.is_terminal,
+        )
+        self._task_id: TaskID | None = None
+        self._active_paths: list[str] = []
+
+    def __enter__(self) -> _TerminalProgressTracker:
+        self._progress.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self._progress.stop()
+
+    def _format_active(self, fallback: str = "") -> str:
+        if not self._active_paths:
+            return escape(fallback)
+        head = self._active_paths[0]
+        if len(self._active_paths) == 1:
+            return escape(head)
+        return escape(f"{head} (+{len(self._active_paths) - 1} more)")
+
+    def handle(self, event: SyncProgressEvent) -> None:
+        if event.stage == "scanning":
+            if self._task_id is None:
+                self._task_id = self._progress.add_task(
+                    "Scanning Google Drive...",
+                    total=None,
+                    current="",
+                )
+            return
+
+        if self._task_id is None:
+            self._task_id = self._progress.add_task(
+                "Processing notes",
+                total=event.total or None,
+                current="",
+            )
+
+        if event.stage == "planned":
+            if event.total > 0:
+                self._progress.update(
+                    self._task_id,
+                    description="Processing notes",
+                    total=event.total,
+                    completed=0,
+                    current="",
+                )
+            else:
+                self._progress.update(
+                    self._task_id,
+                    description="Up to date",
+                    total=1,
+                    completed=1,
+                    current=escape(event.detail),
+                )
+        elif event.stage == "file_start":
+            if event.path and event.path not in self._active_paths:
+                self._active_paths.append(event.path)
+            self._progress.update(
+                self._task_id,
+                completed=event.completed,
+                current=self._format_active(),
+            )
+        elif event.stage == "file_done":
+            if event.path in self._active_paths:
+                self._active_paths.remove(event.path)
+            status_label = f"{event.status}: {event.path}" if event.status else event.path
+            self._progress.update(
+                self._task_id,
+                completed=event.completed,
+                current=self._format_active(fallback=status_label),
+            )
+            if not self._console.is_terminal:
+                logger.info(
+                    "[%d/%d] %s %s (%s)",
+                    event.completed,
+                    event.total,
+                    event.status,
+                    event.path,
+                    event.detail,
+                )
+        elif event.stage == "state_sync":
+            self._progress.update(
+                self._task_id,
+                description="Syncing .state.db...",
+                current="",
+            )
+        elif event.stage == "done":
+            if event.total > 0:
+                self._progress.update(
+                    self._task_id,
+                    completed=event.total,
+                    current="",
+                )
 
 
 @app.command()
@@ -89,9 +230,13 @@ def sync(
     creds = load_credentials(cfg)
     drive = GoogleDriveClient(creds, include_shared_drives=cfg.include_shared_drives)
 
-    with open_state_store(cfg, drive) as state:
+    with open_state_store(cfg, drive) as state, _TerminalProgressTracker(console) as tracker:
         pipeline = NoteSyncPipeline(config=cfg, drive=drive, state=state)
-        summary = pipeline.run(dry_run=dry_run, force=force)
+        summary = pipeline.run(
+            dry_run=dry_run,
+            force=force,
+            on_progress=tracker.handle,
+        )
 
     table = Table(title="Sync Summary" + (" (DRY RUN)" if dry_run else ""))
     table.add_column("File", overflow="fold")

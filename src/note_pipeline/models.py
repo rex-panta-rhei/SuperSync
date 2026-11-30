@@ -158,6 +158,7 @@ class RenderResult:
     temp_pdf_path: Path
     page_count: int
     embedded_pages: dict[int, PageRecognition] = field(default_factory=dict)
+    strokes_only_images: dict[int, Path] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -216,3 +217,16 @@ class RunSummary:
     conflicts: int = 0
     failed: int = 0
     outcomes: list[FileOutcome] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class SyncProgressEvent:
+    """Progress update emitted during NoteSyncPipeline.run()."""
+
+    stage: str  # "scanning" | "planned" | "file_start" | "file_done" | "state_sync" | "done"
+    total: int = 0
+    completed: int = 0
+    path: str = ""
+    action: SyncActionKind | None = None
+    status: str = ""
+    detail: str = ""

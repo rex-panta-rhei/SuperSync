@@ -5,6 +5,8 @@ pkgs.mkShell {
     tesseract
     ghostscript
     qpdf
+    jbig2enc
+    pngquant
   ];
   LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
     pkgs.stdenv.cc.cc.lib

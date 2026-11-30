@@ -325,3 +325,82 @@ def test_e2e_multi_host_partitioned_state_bootstrap_and_opt_out(
         s_local = p_local.run()
         assert s_local.processed == 1
         assert ".state.db" not in fake_drive.children_map("dst_local_only")
+
+
+def test_progress_callback_and_terminal_tracker_across_stages(
+    fake_drive: FakeDriveBackend,
+    tmp_path: Path,
+    fixed_clock,
+    caplog,
+) -> None:
+    import logging
+
+    from rich.console import Console
+
+    from note_pipeline.cli import _TerminalProgressTracker
+    from note_pipeline.models import SyncProgressEvent
+    from note_pipeline.state import open_state_store
+    from tests.test_dest_preservation import FastStubOcr, FastStubRenderer
+
+    fake_drive.seed_file("src_root", "[2026] Alpha.note", b"ALPHA")
+    fake_drive.seed_file("src_root", "Beta.note", b"BETA")
+    fake_drive.seed_file("src_root", "Gamma.note", b"GAMMA")
+
+    cfg = PipelineConfig(
+        source_folder_id="src_root",
+        destination_folder_id="dst_root",
+        state_db_path=tmp_path / "state.db",
+        max_workers=2,
+    )
+
+    with open_state_store(cfg, fake_drive) as state:
+        pipeline = NoteSyncPipeline(
+            config=cfg,
+            drive=fake_drive,
+            state=state,
+            renderer=FastStubRenderer(),
+            ocr_engine=FastStubOcr(),
+            clock=fixed_clock,
+        )
+
+        # 1. Dry-run emits scanning -> planned -> done
+        dry_events: list[SyncProgressEvent] = []
+        pipeline.run(dry_run=True, on_progress=dry_events.append)
+        assert [e.stage for e in dry_events] == ["scanning", "planned", "done"]
+
+        # 2. Multi-worker sync feeds both event list and interactive Rich tracker cleanly
+        events: list[SyncProgressEvent] = []
+        tty_console = Console(file=io.StringIO(), force_terminal=True, width=120)
+        with _TerminalProgressTracker(tty_console) as tracker:
+
+            def _both(ev: SyncProgressEvent) -> None:
+                events.append(ev)
+                tracker.handle(ev)
+
+            summary = pipeline.run(on_progress=_both)
+
+        assert summary.processed == 3
+        stages = [e.stage for e in events]
+        assert stages[0] == "scanning"
+        assert stages[1] == "planned"
+        assert stages[-2] == "state_sync"
+        assert stages[-1] == "done"
+
+        planned = events[1]
+        assert planned.total == 3
+        assert planned.completed == 0
+
+        starts = [e for e in events if e.stage == "file_start"]
+        dones = [e for e in events if e.stage == "file_done"]
+        assert len(starts) == 3
+        assert len(dones) == 3
+        assert [e.completed for e in dones] == [1, 2, 3]
+        assert {e.path for e in dones} == {"[2026] Alpha.note", "Beta.note", "Gamma.note"}
+
+        # 3. Non-TTY tracker logs concise [completed/total] progress lines without ANSI bar
+        non_tty_console = Console(file=io.StringIO(), force_terminal=False)
+        with caplog.at_level(logging.INFO, logger="note_pipeline.cli"):
+            with _TerminalProgressTracker(non_tty_console) as log_tracker:
+                for ev in events:
+                    log_tracker.handle(ev)
+        assert any("[3/3]" in rec.message for rec in caplog.records)

@@ -53,10 +53,13 @@ class PipelineConfig(BaseSettings):
 
     # Local offline OCR options (OCRmyPDF + Tesseract)
     ocr_languages: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["eng"])
-    ocr_force: bool = True
+    ocr_force: bool = False
     ocr_deskew: bool = False
     ocr_optimize: int = Field(default=1, ge=0, le=3)
     ocr_jobs: int = Field(default=1, ge=1)
+    ocr_pagesegmode: int | None = Field(default=None, ge=0, le=13)
+    ocr_oversample: int | None = Field(default=None, ge=72, le=1200)
+    ocr_strip_background: bool = False
 
     # Destination sync & preservation policies
     update_strategy: Literal["update_in_place", "replace_file"] = "update_in_place"
@@ -135,6 +138,9 @@ class PipelineConfig(BaseSettings):
             "ocr_force": self.ocr_force,
             "ocr_deskew": self.ocr_deskew,
             "ocr_optimize": self.ocr_optimize,
+            "ocr_pagesegmode": self.ocr_pagesegmode,
+            "ocr_oversample": self.ocr_oversample,
+            "ocr_strip_background": self.ocr_strip_background,
         }
         encoded = json.dumps(payload, sort_keys=True).encode("utf-8")
         return hashlib.sha256(encoded).hexdigest()[:16]
