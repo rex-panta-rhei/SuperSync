@@ -28,13 +28,15 @@ brew install tesseract ghostscript qpdf jbig2enc pngquant
 
 ### NixOS
 
-On NixOS, provide `python3`, `tesseract`, `ghostscript`, `qpdf`, `jbig2enc`, and `pngquant` along with `stdenv.cc.cc.lib` and `zlib` so prebuilt native Python wheels (such as `numpy`, `Pillow`, `lxml`, and `pikepdf`) can load inside `.venv`.
+On NixOS, provide `python3`, `ollama` (for the default Vision LLM fallback), and optionally `tesseract`, `ghostscript`, `qpdf`, `jbig2enc`, and `pngquant` along with `stdenv.cc.cc.lib` and `zlib` so prebuilt native Python wheels (such as `numpy`, `Pillow`, `lxml`, and `pikepdf`) can load inside `.venv`.
 
 > `pkgs.tesseract` bundles all Tesseract language packs by default. For a smaller closure, replace `tesseract` with `(tesseract.override { enableLanguages = [ "eng" ]; })`.
+>
+> For GPU-accelerated Ollama inside `shell.nix`, replace `ollama` with `ollama-vulkan` (cross-vendor), `ollama-rocm` (AMD), or `ollama-cuda` (NVIDIA; requires `import <nixpkgs> { config.allowUnfree = true; }` or `NIXPKGS_ALLOW_UNFREE=1`).
 
-**Option 1: Project shell (`shell.nix`)**
+**Option 1: Self-contained project shell (`shell.nix`)**
 
-Use the included [shell.nix](shell.nix) in the repository root:
+Use the included [shell.nix](shell.nix) in the repository root (contains both Python/OCR prerequisites and `ollama` without modifying `/etc/nixos/configuration.nix`):
 
 ```nix
 { pkgs ? import <nixpkgs> {} }:
@@ -46,6 +48,7 @@ pkgs.mkShell {
     qpdf
     jbig2enc
     pngquant
+    ollama # CPU default; swap for ollama-vulkan, ollama-rocm, or ollama-cuda (unfree)
   ];
   LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
     pkgs.stdenv.cc.cc.lib
@@ -63,10 +66,21 @@ source .venv/bin/activate
 pip install -e ".[dev]"
 ```
 
+If you are using the default Ollama backend inside `nix-shell`, start the Ollama server for your session and pull the model once (models persist in `~/.ollama/models` across shell sessions):
+
+```bash
+ollama serve >/dev/null 2>&1 &
+ollama pull qwen2.5vl:7b
+```
+
 Then, while inside `nix-shell`, follow [Configuration & Usage](#configuration--usage) to create `config.yaml` and run `note-pipeline` commands. Once configured, subsequent or scheduled runs without an interactive shell can use:
 
 ```bash
+# If Ollama is already running (e.g. services.ollama or another host)
 nix-shell --run ".venv/bin/note-pipeline sync --config config.yaml"
+
+# Or fully self-contained (starts Ollama for the run and stops it on exit)
+nix-shell --run 'ollama serve >/dev/null 2>&1 & OLLAMA_PID=$!; trap "kill $OLLAMA_PID 2>/dev/null || true" EXIT; sleep 2; .venv/bin/note-pipeline sync --config config.yaml'
 ```
 
 **Option 2: Declarative system configuration (`/etc/nixos/configuration.nix`)**
@@ -83,6 +97,12 @@ environment.systemPackages = with pkgs; [
   pngquant
 ];
 
+services.ollama = {
+  enable = true;
+  # Optional GPU acceleration: "cuda" (NVIDIA) or "rocm" (AMD)
+  # acceleration = "cuda";
+};
+
 programs.nix-ld.enable = true;
 programs.nix-ld.libraries = with pkgs; [
   stdenv.cc.cc.lib
@@ -90,7 +110,7 @@ programs.nix-ld.libraries = with pkgs; [
 ];
 ```
 
-Apply the configuration with `sudo nixos-rebuild switch`, then follow the standard [Installation](#installation) and [Configuration & Usage](#configuration--usage) steps below.
+Apply the configuration with `sudo nixos-rebuild switch`, pull your vision model (`ollama pull qwen2.5vl:7b`), and then follow the standard [Installation](#installation) and [Configuration & Usage](#configuration--usage) steps below.
 
 ## Installation
 
@@ -127,18 +147,8 @@ By default, pages with completed Supernote **Real-Time Recognition (RTR)** text 
 
 ### Install Ollama & Pull a Vision Model
 
-- **NixOS (`/etc/nixos/configuration.nix`):**
-  ```nix
-  services.ollama = {
-    enable = true;
-    # Optional GPU acceleration: "cuda" (NVIDIA) or "rocm" (AMD)
-    # acceleration = "cuda";
-  };
-  ```
-  Rebuild with `sudo nixos-rebuild switch`, then pull a vision model:
-  ```bash
-  ollama pull qwen2.5vl:7b
-  ```
+- **NixOS (self-contained in `nix-shell`):** Included in [shell.nix](shell.nix) (see [Option 1 under NixOS](#nixos)). Start with `ollama serve >/dev/null 2>&1 &` inside `nix-shell` and run `ollama pull qwen2.5vl:7b` once (downloaded models persist in `~/.ollama/models`).
+- **NixOS (system service in `/etc/nixos/configuration.nix`):** Enable `services.ollama.enable = true;` (see [Option 2 under NixOS](#nixos)), rebuild with `sudo nixos-rebuild switch`, and run `ollama pull qwen2.5vl:7b`.
 - **macOS / Linux:** Install from [ollama.com](https://ollama.com), ensure `ollama serve` is running, and run:
   ```bash
   ollama pull qwen2.5vl:7b
