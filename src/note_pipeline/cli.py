@@ -200,6 +200,12 @@ def auth(
     console.print(f"[green]Authenticated successfully ({cfg.auth_mode}).[/green]")
     console.print(f"  Source folder:      {src.name} ({src.file_id})")
     console.print(f"  Destination folder: {dst.name} ({dst.file_id})")
+    if cfg.ocr_backend == "ollama":
+        from note_pipeline.ocr import check_ollama_ready
+
+        ok, msg = check_ollama_ready(cfg.ollama_base_url, cfg.ollama_model)
+        color = "green" if ok else "yellow"
+        console.print(f"  Ollama OCR backend: [{color}]{msg}[/{color}]")
 
 
 @app.command()
@@ -227,6 +233,16 @@ def sync(
     """Run incremental recursive sync from source Drive through offline OCR to destination Drive."""
     _configure_logging(verbose)
     cfg = load_config(config_file, overrides={"max_workers": workers})
+    if not dry_run and cfg.ocr_backend == "ollama":
+        from note_pipeline.ocr import check_ollama_ready
+
+        ok, msg = check_ollama_ready(cfg.ollama_base_url, cfg.ollama_model)
+        if not ok:
+            logger.warning(
+                "%s (RTR notes will still process; non-RTR notes will fail and retry next run)",
+                msg,
+            )
+
     creds = load_credentials(cfg)
     drive = GoogleDriveClient(creds, include_shared_drives=cfg.include_shared_drives)
 

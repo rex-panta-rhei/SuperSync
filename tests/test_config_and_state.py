@@ -48,35 +48,67 @@ def test_config_rejects_same_source_and_destination() -> None:
 
 
 def test_pipeline_signature_changes_with_ocr_or_render_settings() -> None:
-    c1 = PipelineConfig(source_folder_id="s", destination_folder_id="d", ocr_languages=["eng"])
-    c2 = PipelineConfig(
-        source_folder_id="s", destination_folder_id="d", ocr_languages=["eng", "spa"]
-    )
-    c3 = PipelineConfig(source_folder_id="s", destination_folder_id="d", vectorize=False)
-    c4 = PipelineConfig(
-        source_folder_id="s", destination_folder_id="d", use_embedded_recognition=False
-    )
-    c5 = PipelineConfig(source_folder_id="s", destination_folder_id="d", ocr_force=True)
-    c6 = PipelineConfig(source_folder_id="s", destination_folder_id="d", ocr_pagesegmode=6)
-    c7 = PipelineConfig(source_folder_id="s", destination_folder_id="d", ocr_oversample=300)
-    c8 = PipelineConfig(
-        source_folder_id="s", destination_folder_id="d", ocr_strip_background=True
-    )
+    # Default backend: Supernote RTR + Ollama Vision LLM fallback
+    c_ollama = PipelineConfig(source_folder_id="s", destination_folder_id="d")
+    assert c_ollama.use_embedded_recognition is True
+    assert c_ollama.ocr_backend == "ollama"
+    assert c_ollama.ollama_base_url == "http://localhost:11434"
+    assert c_ollama.ollama_model == "qwen2.5vl:7b"
+    assert c_ollama.ocr_force is False
+    assert c_ollama.ocr_pagesegmode is None
+    assert c_ollama.ocr_oversample is None
+    assert c_ollama.ocr_strip_background is False
 
-    assert c1.use_embedded_recognition is True
-    assert c1.ocr_force is False
-    assert c1.ocr_pagesegmode is None
-    assert c1.ocr_oversample is None
-    assert c1.ocr_strip_background is False
+    ollama_sig = c_ollama.compute_pipeline_signature()
+    for variant in (
+        PipelineConfig(source_folder_id="s", destination_folder_id="d", vectorize=False),
+        PipelineConfig(
+            source_folder_id="s", destination_folder_id="d", use_embedded_recognition=False
+        ),
+        PipelineConfig(
+            source_folder_id="s", destination_folder_id="d", ollama_model="qwen2.5vl:3b"
+        ),
+        PipelineConfig(
+            source_folder_id="s", destination_folder_id="d", ollama_prompt="Custom prompt"
+        ),
+        PipelineConfig(source_folder_id="s", destination_folder_id="d", ocr_strip_background=True),
+        PipelineConfig(source_folder_id="s", destination_folder_id="d", ocr_backend="tesseract"),
+    ):
+        assert variant.compute_pipeline_signature() != ollama_sig
 
-    base_sig = c1.compute_pipeline_signature()
-    for variant in (c2, c3, c4, c5, c6, c7, c8):
-        assert variant.compute_pipeline_signature() != base_sig
+    # Tesseract backend signature invalidates on Tesseract-specific settings
+    c_tess = PipelineConfig(
+        source_folder_id="s",
+        destination_folder_id="d",
+        ocr_backend="tesseract",
+        ocr_languages=["eng"],
+    )
+    tess_sig = c_tess.compute_pipeline_signature()
+    for variant in (
+        c_tess.model_copy(update={"ocr_languages": ["eng", "spa"]}),
+        c_tess.model_copy(update={"ocr_force": True}),
+        c_tess.model_copy(update={"ocr_pagesegmode": 6}),
+        c_tess.model_copy(update={"ocr_oversample": 300}),
+        c_tess.model_copy(update={"ocr_strip_background": True}),
+    ):
+        assert variant.compute_pipeline_signature() != tess_sig
+
+    # Trailing slash normalized on ollama_base_url
+    c_slash = PipelineConfig(
+        source_folder_id="s",
+        destination_folder_id="d",
+        ollama_base_url="http://gpu-box.local:11434/",
+    )
+    assert c_slash.ollama_base_url == "http://gpu-box.local:11434"
 
     with pytest.raises(ValueError):
         PipelineConfig(source_folder_id="s", destination_folder_id="d", ocr_pagesegmode=99)
     with pytest.raises(ValueError):
         PipelineConfig(source_folder_id="s", destination_folder_id="d", ocr_oversample=10)
+    with pytest.raises(ValueError):
+        PipelineConfig(source_folder_id="s", destination_folder_id="d", ollama_model="   ")
+    with pytest.raises(ValueError):
+        PipelineConfig(source_folder_id="s", destination_folder_id="d", ollama_base_url=" ")
 
 
 def test_state_store_publish_orphan_archive_lifecycle(tmp_path: Path) -> None:

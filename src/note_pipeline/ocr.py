@@ -1,14 +1,18 @@
-"""Local offline OCR engine with Supernote embedded RTR text overlay and Tesseract fallback."""
+"""Local offline OCR engines: Supernote RTR overlay, Ollama Vision LLM, and Tesseract fallback."""
 
 from __future__ import annotations
 
+import base64
 import csv
 import io
+import json
 import re
 import statistics
 import subprocess
 import tempfile
 import threading
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -18,11 +22,13 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas
 
+from note_pipeline.config import DEFAULT_OLLAMA_OCR_PROMPT
 from note_pipeline.models import OcrResult, PageRecognition, RecognizedWord
 
 _FONT_LOCK = threading.Lock()
 _OVERLAY_FONT_NAME: str | None = None
 _OCR_SKIPPED_RE = re.compile(r"^\s*\[OCR skipped on page\(s\)\s+[0-9,\-\s]+\]\s*$")
+_FENCE_RE = re.compile(r"^\s*```[a-zA-Z0-9_-]*\n(.*?)\n```\s*$", re.DOTALL)
 
 
 class OcrEngine(Protocol):
@@ -36,6 +42,7 @@ class OcrEngine(Protocol):
         *,
         embedded_pages: dict[int, PageRecognition] | None = None,
         strokes_only_images: dict[int, Path] | None = None,
+        ocr_page_images: dict[int, Path] | None = None,
     ) -> OcrResult: ...
 
 
@@ -374,7 +381,9 @@ class OcrMyPdfEngine:
         *,
         embedded_pages: dict[int, PageRecognition] | None = None,
         strokes_only_images: dict[int, Path] | None = None,
+        ocr_page_images: dict[int, Path] | None = None,
     ) -> OcrResult:
+        _ = ocr_page_images
         if not temp_pdf_path.exists():
             raise FileNotFoundError(f"Temporary PDF not found: {temp_pdf_path}")
 
@@ -593,4 +602,250 @@ class OcrMyPdfEngine:
             extracted_chars=len(cleaned_text.strip()),
             embedded_text_pages=embedded_count,
             ocr_fallback_pages=expected_pages - embedded_count,
+        )
+
+
+def _clean_llm_ocr_output(raw: str) -> str:
+    """Strip accidental outer markdown code fences and normalize whitespace."""
+    stripped = raw.strip()
+    match = _FENCE_RE.match(stripped)
+    if match:
+        stripped = match.group(1).strip()
+    return stripped
+
+
+def _render_pdf_page_to_png(
+    pdf_path: Path,
+    page_index: int,
+    out_png: Path,
+    *,
+    dpi: int = 200,
+) -> Path:
+    """Render a single 0-based PDF page to PNG via Ghostscript when no pre-rendered PNG exists."""
+    page_num = page_index + 1
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "gs",
+        "-q",
+        "-dNOPAUSE",
+        "-dBATCH",
+        "-sDEVICE=png16m",
+        f"-r{dpi}",
+        f"-dFirstPage={page_num}",
+        f"-dLastPage={page_num}",
+        f"-sOutputFile={out_png}",
+        str(pdf_path),
+    ]
+    subprocess.run(cmd, capture_output=True, text=True, check=True)
+    if not out_png.exists():
+        raise RuntimeError(f"Ghostscript failed to render page {page_num} of {pdf_path.name}")
+    return out_png
+
+
+def _ollama_model_matches(requested: str, available_names: set[str]) -> bool:
+    if requested in available_names:
+        return True
+    if ":" not in requested and f"{requested}:latest" in available_names:
+        return True
+    return False
+
+
+def check_ollama_ready(
+    base_url: str,
+    model: str,
+    *,
+    timeout_seconds: float = 5.0,
+) -> tuple[bool, str]:
+    """Verify Ollama is reachable and the configured vision model is available."""
+    url = f"{base_url.rstrip('/')}/api/tags"
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        return False, f"Cannot reach Ollama at {base_url}: {exc}"
+
+    models_raw = data.get("models") if isinstance(data, dict) else None
+    available: set[str] = set()
+    if isinstance(models_raw, list):
+        for entry in models_raw:
+            if isinstance(entry, dict):
+                for key in ("name", "model"):
+                    val = entry.get(key)
+                    if isinstance(val, str) and val.strip():
+                        available.add(val.strip())
+
+    if not _ollama_model_matches(model, available):
+        return (
+            False,
+            f"Ollama model {model!r} is not installed at {base_url}. "
+            f"Run: ollama pull {model}",
+        )
+    return True, f"Ollama ready ({model} at {base_url})"
+
+
+class OllamaVisionOcrEngine:
+    """Local offline OCR engine prioritizing Supernote RTR text with Ollama Vision LLM fallback.
+
+    Failure semantics:
+    - If Ollama fails on any non-RTR page (unreachable, missing model, timeout, HTTP/JSON error),
+      this engine raises before creating output_pdf_path or output_txt_path so the pipeline records
+      the file as FAILED, cleans up its temporary directory, and continues with the next item.
+    - Never falls back silently to Tesseract.
+    """
+
+    def __init__(
+        self,
+        *,
+        base_url: str = "http://localhost:11434",
+        model: str = "qwen2.5vl:7b",
+        timeout_seconds: float = 180.0,
+        prompt: str = DEFAULT_OLLAMA_OCR_PROMPT,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.timeout_seconds = timeout_seconds
+        self.prompt = prompt
+        self._request_lock = threading.Lock()
+
+    def _transcribe_image(self, image_path: Path) -> str:
+        img_b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
+        payload = json.dumps(
+            {
+                "model": self.model,
+                "prompt": self.prompt,
+                "images": [img_b64],
+                "stream": False,
+                "options": {"temperature": 0},
+            }
+        ).encode("utf-8")
+
+        req = urllib.request.Request(
+            f"{self.base_url}/api/generate",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+
+        with self._request_lock:
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+                    raw_body = resp.read().decode("utf-8")
+            except urllib.error.HTTPError as exc:
+                err_body = ""
+                try:
+                    err_body = exc.read().decode("utf-8", errors="replace").strip()
+                except Exception:
+                    pass
+                if exc.code == 404 or "not found" in err_body.lower():
+                    raise RuntimeError(
+                        f"Ollama model {self.model!r} not found at {self.base_url}. "
+                        f"Pull it with: ollama pull {self.model}"
+                    ) from exc
+                raise RuntimeError(
+                    f"Ollama HTTP {exc.code} from {self.base_url}: {err_body or exc.reason}"
+                ) from exc
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                raise RuntimeError(
+                    f"Ollama request failed at {self.base_url} (model={self.model}): {exc}"
+                ) from exc
+
+        try:
+            data = json.loads(raw_body)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Ollama returned invalid JSON: {exc}") from exc
+
+        if not isinstance(data, dict):
+            raise RuntimeError("Ollama returned unexpected non-object JSON payload")
+        if data.get("error"):
+            raise RuntimeError(f"Ollama error: {data['error']}")
+
+        response_text = data.get("response")
+        if not isinstance(response_text, str):
+            raise RuntimeError("Ollama response missing 'response' text field")
+        return _clean_llm_ocr_output(response_text)
+
+    def process(
+        self,
+        temp_pdf_path: Path,
+        output_pdf_path: Path,
+        output_txt_path: Path,
+        *,
+        embedded_pages: dict[int, PageRecognition] | None = None,
+        strokes_only_images: dict[int, Path] | None = None,
+        ocr_page_images: dict[int, Path] | None = None,
+    ) -> OcrResult:
+        if not temp_pdf_path.exists():
+            raise FileNotFoundError(f"Temporary PDF not found: {temp_pdf_path}")
+
+        src_reader = PdfReader(str(temp_pdf_path))
+        expected_pages = len(src_reader.pages)
+        if expected_pages <= 0:
+            raise ValueError(f"Temporary PDF {temp_pdf_path} has 0 pages")
+
+        valid_embedded: dict[int, PageRecognition] = {
+            idx: rec
+            for idx, rec in (embedded_pages or {}).items()
+            if 0 <= idx < expected_pages and rec.text.strip()
+        }
+
+        provided_images: dict[int, Path] = {}
+        for source_map in (ocr_page_images, strokes_only_images):
+            for idx, img_path in (source_map or {}).items():
+                if 0 <= idx < expected_pages and img_path.exists():
+                    provided_images.setdefault(idx, img_path)
+
+        fallback_indices = [idx for idx in range(expected_pages) if idx not in valid_embedded]
+        ollama_recognized: dict[int, PageRecognition] = {}
+
+        if fallback_indices:
+            with tempfile.TemporaryDirectory(
+                prefix="sn_ollama_", dir=str(temp_pdf_path.parent)
+            ) as work_str:
+                work_dir = Path(work_str)
+                for idx in fallback_indices:
+                    img_path = provided_images.get(idx)
+                    if img_path is None:
+                        img_path = _render_pdf_page_to_png(
+                            temp_pdf_path, idx, work_dir / f"page_{idx:04d}.png"
+                        )
+                    page_text = self._transcribe_image(img_path)
+                    ollama_recognized[idx] = PageRecognition(
+                        page_index=idx,
+                        text=page_text,
+                    )
+
+        # Only create output files after all pages have succeeded cleanly.
+        output_pdf_path.parent.mkdir(parents=True, exist_ok=True)
+        output_txt_path.parent.mkdir(parents=True, exist_ok=True)
+
+        all_recognized: dict[int, PageRecognition] = {**valid_embedded, **ollama_recognized}
+        non_empty_overlays = {
+            idx: rec for idx, rec in all_recognized.items() if rec.text.strip()
+        }
+        _apply_embedded_overlays(temp_pdf_path, output_pdf_path, non_empty_overlays)
+
+        out_reader = PdfReader(str(output_pdf_path))
+        out_pages = len(out_reader.pages)
+        if out_pages != expected_pages:
+            raise RuntimeError(
+                f"Searchable PDF page count mismatch: expected {expected_pages}, got {out_pages}"
+            )
+        _ = [(page.extract_text() or "") for page in out_reader.pages]
+
+        page_texts = [
+            _normalize_plain_text(all_recognized[idx].text).strip()
+            for idx in range(expected_pages)
+            if idx in all_recognized and all_recognized[idx].text.strip()
+        ]
+        cleaned_text = _normalize_plain_text("\n\n".join(page_texts))
+        output_txt_path.write_text(cleaned_text, encoding="utf-8")
+
+        return OcrResult(
+            pdf_path=output_pdf_path,
+            txt_path=output_txt_path,
+            page_count=out_pages,
+            extracted_chars=len(cleaned_text.strip()),
+            embedded_text_pages=len(valid_embedded),
+            ocr_fallback_pages=len(fallback_indices),
         )

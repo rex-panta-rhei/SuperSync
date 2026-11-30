@@ -1,11 +1,12 @@
 # Supernote Google Drive Offline OCR Pipeline (`supernote-drive-ocr`)
 
-A Python pipeline that recursively syncs **Supernote `.note`** files from a Google Drive folder, renders each file locally to an ephemeral temporary PDF (`supernotelib`), uses **Supernote's embedded Real-Time Recognition (RTR) text** when available (falling back per page to **purely local/offline OCR** via `OCRmyPDF` + Tesseract) to extract plain text (`.txt`) and build a searchable final `.pdf`, and uploads both outputs to a **mirrored Google Drive destination folder** while strictly preserving destination-only and previously synced files.
+A Python pipeline that recursively syncs **Supernote `.note`** files from a Google Drive folder, renders each file locally to an ephemeral temporary PDF (`supernotelib`), uses **Supernote's embedded Real-Time Recognition (RTR) text** when available (falling back per page to a **100% local Vision LLM via Ollama** by default, or optionally `OCRmyPDF` + Tesseract) to extract plain text (`.txt`) and build a searchable final `.pdf`, and uploads both outputs to a **mirrored Google Drive destination folder** while strictly preserving destination-only and previously synced files.
 
 ## Key Behaviors
 
 - **Recursive mirrored sync**: Preserves nested Google Drive folder structures from `source_folder_id` into `destination_folder_id`.
-- **Hybrid `.note` RTR + 100% local/offline OCR fallback**: Uses `supernotelib` for `.note` → temporary PDF rendering and extracts embedded Supernote Real-Time Recognition text per page (`use_embedded_recognition: true`), overlaying an invisible vector-preserving PDF text layer (`textRenderMode=3`) without rasterization. Pages without embedded recognition text (Standard `.note` files or unrecognized pages) automatically fall back to local `ocrmypdf` + `tesseract-ocr`. No third-party OCR APIs are called.
+- **Hybrid `.note` RTR + 100% local Ollama Vision LLM fallback**: Uses `supernotelib` for `.note` → vector PDF rendering and extracts embedded Supernote Real-Time Recognition text per page (`use_embedded_recognition: true`), overlaying an invisible vector-preserving PDF text layer (`textRenderMode=3`) without rasterization. Pages without embedded recognition text (Standard `.note` files or unrecognized pages) automatically fall back to a local Ollama Vision LLM (`ocr_backend: "ollama"`, default `qwen2.5vl:7b`)—or optionally `ocr_backend: "tesseract"` (`ocrmypdf` + `tesseract-ocr`). No third-party cloud OCR APIs are called.
+- **Per-file fault isolation**: If Ollama is unavailable or fails on a non-RTR file, its temporary intermediates are cleaned up, no partial outputs are uploaded, the file is recorded as `failed` for automatic retry on the next sync, and the pipeline continues to the next item in the queue.
 - **Ephemeral local intermediates**: Downloaded `.note` files, temporary PDFs, and staged outputs live in per-document temporary directories and are removed automatically after upload or failure.
 - **Destination-only file preservation**: Any files or folders manually placed in the destination Google Drive folder are never deleted or overwritten.
 - **Non-destructive source deletions**: Deleting a `.note` file from source Google Drive leaves its destination `.pdf` and `.txt` intact.
@@ -120,57 +121,86 @@ pip install -e ".[dev]"
    note-pipeline verify --config config.yaml
    ```
 
+## Local Vision LLM Setup (Ollama — Default Fallback)
+
+By default, pages with completed Supernote **Real-Time Recognition (RTR)** text use Supernote's embedded MyScript recognition directly (`use_embedded_recognition: true`), and pages without embedded recognition text (Standard `.note` files or unrecognized pages) fall back to a local **Ollama Vision LLM** (`ocr_backend: "ollama"`).
+
+### Install Ollama & Pull a Vision Model
+
+- **NixOS (`/etc/nixos/configuration.nix`):**
+  ```nix
+  services.ollama = {
+    enable = true;
+    # Optional GPU acceleration: "cuda" (NVIDIA) or "rocm" (AMD)
+    # acceleration = "cuda";
+  };
+  ```
+  Rebuild with `sudo nixos-rebuild switch`, then pull a vision model:
+  ```bash
+  ollama pull qwen2.5vl:7b
+  ```
+- **macOS / Linux:** Install from [ollama.com](https://ollama.com), ensure `ollama serve` is running, and run:
+  ```bash
+  ollama pull qwen2.5vl:7b
+  ```
+- **Model tips:**
+  - `qwen2.5vl:7b` (default): strong handwriting accuracy on GPU (8 GB+ VRAM) or patient CPU runs.
+  - `qwen2.5vl:3b`: lighter and faster on CPU-only or 4–6 GB VRAM machines.
+  - `gemma3:12b`: great alternative if you have 12 GB+ VRAM.
+  - Running Ollama on another machine on your LAN? Set `ollama_base_url: "http://<host>:11434"` in `config.yaml`.
+
+Verify connectivity and model availability with `note-pipeline auth --config config.yaml`.
+
+> **Failure handling:** If Ollama is stopped, unreachable, or times out while processing a non-RTR `.note`, that file fails cleanly (all temp files are removed, no partial outputs are uploaded, the file is marked `failed` in `.state.db` to retry on the next sync), and the pipeline continues with the remaining files in the queue.
+
 ## OCR Optimization & Quality Tuning
 
-Pages with completed Supernote **Real-Time Recognition (RTR)** text use Supernote's embedded MyScript recognition directly (`use_embedded_recognition: true`), skipping Tesseract completely for better handwriting accuracy and minimal PDF size.
-
-The options below tune **Tesseract fallback pages** (Standard `.note` files or RTR pages whose recognition has not finished yet). Changing any rendering or OCR setting alters the cached pipeline signature and automatically re-processes existing notes on the next `sync`.
+Changing any rendering or OCR setting alters the cached pipeline signature and automatically re-processes existing notes on the next `sync`.
 
 ### Option Reference
 
-| Option | Default | What it does | When to adjust |
+| Option | Default | Applies to | What it does & when to adjust |
 | --- | --- | --- | --- |
-| `ocr_force` | `false` | When `false`, OCRmyPDF runs with `skip_text=True` and grafts an invisible text layer onto the original vector PDF without rasterizing strokes. When `true`, OCRmyPDF strips existing text and rasterizes every page at 400 DPI (larger files, softer zoom). | Keep `false` for crisp, compact vector PDFs. Set `true` only if you write on PDF templates that already contain selectable digital text and want OCRmyPDF to rasterize and OCR the handwriting on top of them. |
-| `ocr_optimize` | `1` | Controls PDF image optimization (`0`=none, `1`=lossless JBIG2/zlib, `2`=lossy `pngquant`/JBIG2, `3`=aggressive). | Use `2` alongside `jbig2enc` and `pngquant` if you use `vectorize: false`, `ocr_force: true`, or bitmap templates and want smaller output PDFs. |
-| `ocr_strip_background` | `false` | Renders a temporary strokes-only PNG with Supernote's `BGLAYER` (ruled lines, grids, dots) hidden onto white, runs Tesseract on the clean strokes, and overlays the invisible text layer back onto the normal PDF (keeping your visible lines/grid intact). | Enable (`true`) for Standard `.note` files written on **lined, grid, or dotted templates**—especially if you see `[tesseract] lots of diacritics - possibly poor OCR`. Leave `false` if you write on blank pages or on printed form templates whose template text should also be OCR'd. |
-| `ocr_pagesegmode` | `null` (PSM `3`) | Sets Tesseract's Page Segmentation Mode (`0`–`13`), controlling how Tesseract detects blocks and lines before recognizing characters. | Leave unset (`null` → PSM `3`, automatic layout) by default. Set `6` (*single uniform block*) for regular top-to-bottom handwritten notes, or `11` (*sparse text*) for diagrams, mind maps, and scattered margin annotations. |
-| `ocr_oversample` | `null` | Minimum DPI (`72`–`1200`) passed to OCRmyPDF (`--oversample`) or Tesseract (`--dpi` in strokes-only mode). | Set to `300` (or `400`) if you write with a very fine pen (e.g. 0.2–0.3 mm needlepoint) or use `vectorize: false` and thin strokes break up during OCR. |
-| `ocr_deskew` | `false` | Straightens tilted pages before OCR (note: triggers page rasterization in OCRmyPDF). | Enable only if handwritten pages are consistently slanted and you don't mind rasterized output. |
+| `ocr_backend` | `"ollama"` | All fallback pages | Choose `"ollama"` (local Vision LLM, best handwriting accuracy, preserves vector PDFs) or `"tesseract"` (OCRmyPDF + Tesseract). |
+| `ollama_base_url` | `"http://localhost:11434"` | `ollama` | Base URL of your local or LAN Ollama server. |
+| `ollama_model` | `"qwen2.5vl:7b"` | `ollama` | Any vision-capable Ollama model tag. Changing the model automatically re-OCRs notes on the next sync. |
+| `ollama_timeout_seconds` | `180.0` | `ollama` | Per-page HTTP timeout in seconds. Increase (e.g. `300`) on slower CPU-only hosts. |
+| `ollama_prompt` | *(verbatim text prompt)* | `ollama` | Custom transcription instruction sent alongside each page image. |
+| `ocr_strip_background` | `false` | `ollama` & `tesseract` | Hides Supernote's `BGLAYER` (ruled lines, grids, dots) onto solid white for the OCR pass while keeping the visible template in the final PDF. Helpful for lined/grid Standard `.note` files; leave `false` if you want printed form/template headings transcribed too. |
+| `ocr_force` | `false` | `tesseract` | When `false`, OCRmyPDF runs with `skip_text=True` and grafts an invisible text layer onto the original vector PDF without rasterizing strokes. Set `true` only if you write on text-bearing PDF templates and want full raster OCR. |
+| `ocr_optimize` | `1` | `tesseract` | PDF image optimization (`0`=none, `1`=lossless JBIG2/zlib, `2`=lossy `pngquant`/JBIG2, `3`=aggressive). |
+| `ocr_pagesegmode` | `null` (PSM `3`) | `tesseract` | Tesseract Page Segmentation Mode (`0`–`13`): `6` (*uniform block*) for linear notes, `11` (*sparse text*) for diagrams/scattered annotations. |
+| `ocr_oversample` | `null` | `tesseract` | Minimum DPI (`72`–`1200`) for OCRmyPDF `--oversample` / Tesseract `--dpi` (e.g. `300` for fine pens or `vectorize: false`). |
+| `ocr_deskew` | `false` | `tesseract` | Straightens tilted pages before OCR (triggers page rasterization in OCRmyPDF). |
 
 ### Example Profiles (`config.yaml`)
 
-**Lined, grid, or dotted Standard `.note` notebooks** (reduces ruled-line diacritic noise while keeping lines visible in the final PDF):
+**Default (Supernote RTR + local Ollama Vision LLM fallback, vector PDFs preserved):**
 
 ```yaml
 vectorize: true
 use_embedded_recognition: true
+ocr_backend: "ollama"
+ollama_base_url: "http://localhost:11434"
+ollama_model: "qwen2.5vl:7b"
+```
+
+**CPU-only host with lined/grid Standard `.note` notebooks:**
+
+```yaml
+ocr_backend: "ollama"
+ollama_model: "qwen2.5vl:3b"
+ollama_timeout_seconds: 300
+ocr_strip_background: true
+```
+
+**Legacy Tesseract backend (no Ollama service):**
+
+```yaml
+ocr_backend: "tesseract"
 ocr_force: false
 ocr_strip_background: true
 ocr_pagesegmode: 6
-```
-
-**Diagrams, mind maps, or scattered margin notes:**
-
-```yaml
-ocr_force: false
-ocr_strip_background: true
-ocr_pagesegmode: 11
-```
-
-**Raster rendering (`vectorize: false`) or maximum compression for bitmap templates:**
-
-```yaml
-vectorize: false
-ocr_force: false
-ocr_optimize: 2
-ocr_oversample: 300
-```
-
-**Handwriting written on top of text-bearing PDF forms/planners:**
-
-```yaml
-ocr_force: true
-ocr_optimize: 2
 ```
 
 ## Running Tests
