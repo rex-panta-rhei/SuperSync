@@ -606,3 +606,187 @@ def test_strokes_only_tesseract_tsv_overlay_preserves_vectors_and_extracts_text(
     assert "CLEAN" in p1_text
     assert "2026" in p1_text
     assert b"3 Tr" in reader.pages[1].get_contents().get_data()
+
+
+def test_ollama_engine_hybrid_rtr_and_ollama_fallback_preserves_vectors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import urllib.request
+
+    from PIL import Image
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+
+    from note_pipeline.ocr import OllamaVisionOcrEngine
+
+    vec_pdf = tmp_path / "hybrid_vec.pdf"
+    cvs = canvas.Canvas(str(vec_pdf), pagesize=A4)
+    cvs.line(50, 700, 500, 700)
+    cvs.showPage()
+    cvs.line(50, 650, 500, 650)
+    cvs.showPage()
+    cvs.save()
+
+    p1_png = tmp_path / "ocr_page_p0001.png"
+    Image.new("RGB", (400, 300), "white").save(p1_png)
+
+    captured_requests: list[tuple[str, dict]] = []
+
+    class _FakeHttpResp:
+        def __init__(self, body: dict) -> None:
+            self._data = json.dumps(body).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            pass
+
+    def _fake_urlopen(req, timeout=None):
+        body = json.loads(req.data.decode("utf-8"))
+        captured_requests.append((req.full_url, body))
+        return _FakeHttpResp(
+            {"response": "```text\nOllama Transcribed Page One\n- Bullet item\n```"}
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    engine = OllamaVisionOcrEngine(
+        base_url="http://localhost:11434",
+        model="qwen2.5vl:7b",
+        timeout_seconds=60.0,
+    )
+    out_pdf = tmp_path / "out.pdf"
+    out_txt = tmp_path / "out.txt"
+    result = engine.process(
+        vec_pdf,
+        out_pdf,
+        out_txt,
+        embedded_pages={0: PageRecognition(page_index=0, text="MyScript RTR Page Zero")},
+        ocr_page_images={1: p1_png},
+    )
+
+    assert len(captured_requests) == 1
+    req_url, req_body = captured_requests[0]
+    assert req_url == "http://localhost:11434/api/generate"
+    assert req_body["model"] == "qwen2.5vl:7b"
+    assert req_body["stream"] is False
+    assert req_body["options"] == {"temperature": 0}
+    assert len(req_body["images"]) == 1
+
+    assert result.page_count == 2
+    assert result.embedded_text_pages == 1
+    assert result.ocr_fallback_pages == 1
+
+    txt = out_txt.read_text(encoding="utf-8")
+    assert txt == "MyScript RTR Page Zero\n\nOllama Transcribed Page One\n- Bullet item\n"
+    assert "```" not in txt
+
+    reader = PdfReader(str(out_pdf))
+    assert len(reader.pages) == 2
+    assert len(reader.pages[0].images) == 0
+    assert len(reader.pages[1].images) == 0
+    assert "MyScript RTR Page Zero" in (reader.pages[0].extract_text() or "")
+    assert "Ollama Transcribed Page One" in (reader.pages[1].extract_text() or "")
+    assert b"3 Tr" in reader.pages[1].get_contents().get_data()
+
+
+def test_ollama_engine_skips_http_when_all_pages_embedded_and_fails_cleanly_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import urllib.error
+    import urllib.request
+
+    from PIL import Image
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+
+    from note_pipeline.ocr import OllamaVisionOcrEngine, check_ollama_ready
+
+    vec_pdf = tmp_path / "two_pages.pdf"
+    cvs = canvas.Canvas(str(vec_pdf), pagesize=A4)
+    cvs.line(50, 700, 400, 700)
+    cvs.showPage()
+    cvs.line(50, 650, 400, 650)
+    cvs.showPage()
+    cvs.save()
+
+    # 1. All-embedded notebook must never call Ollama
+    def _forbid_http(*args, **kwargs):
+        raise AssertionError("Ollama HTTP must NOT be called when all pages have RTR text")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _forbid_http)
+    engine = OllamaVisionOcrEngine(model="qwen2.5vl:7b")
+    out_rtr_pdf = tmp_path / "rtr.pdf"
+    out_rtr_txt = tmp_path / "rtr.txt"
+    res = engine.process(
+        vec_pdf,
+        out_rtr_pdf,
+        out_rtr_txt,
+        embedded_pages={
+            0: PageRecognition(page_index=0, text="RTR One"),
+            1: PageRecognition(page_index=1, text="RTR Two"),
+        },
+    )
+    assert res.embedded_text_pages == 2
+    assert res.ocr_fallback_pages == 0
+    assert out_rtr_txt.read_text(encoding="utf-8") == "RTR One\n\nRTR Two\n"
+
+    # 2. Mid-document Ollama failure creates ZERO partial output files
+    p0_png = tmp_path / "p0.png"
+    p1_png = tmp_path / "p1.png"
+    Image.new("RGB", (200, 200), "white").save(p0_png)
+    Image.new("RGB", (200, 200), "white").save(p1_png)
+
+    call_count = 0
+
+    class _OkResp:
+        def read(self) -> bytes:
+            return json.dumps({"response": "Page 0 OK"}).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            pass
+
+    def _fail_on_second(req, timeout=None):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return _OkResp()
+        raise urllib.error.URLError("connection refused")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fail_on_second)
+    fail_pdf = tmp_path / "fail_out.pdf"
+    fail_txt = tmp_path / "fail_out.txt"
+    with pytest.raises(RuntimeError, match="Ollama request failed"):
+        engine.process(
+            vec_pdf,
+            fail_pdf,
+            fail_txt,
+            ocr_page_images={0: p0_png, 1: p1_png},
+        )
+    assert not fail_pdf.exists()
+    assert not fail_txt.exists()
+
+    # 3. check_ollama_ready reports ready vs missing model vs unreachable
+    class _TagsResp:
+        def read(self) -> bytes:
+            return json.dumps({"models": [{"name": "qwen2.5vl:7b"}]}).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            pass
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: _TagsResp())
+    ok, _ = check_ollama_ready("http://localhost:11434", "qwen2.5vl:7b")
+    assert ok is True
+    ok_missing, msg_missing = check_ollama_ready("http://localhost:11434", "gemma3:12b")
+    assert ok_missing is False
+    assert "ollama pull gemma3:12b" in msg_missing

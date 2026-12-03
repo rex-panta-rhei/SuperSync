@@ -404,3 +404,130 @@ def test_progress_callback_and_terminal_tracker_across_stages(
                 for ev in events:
                     log_tracker.handle(ev)
         assert any("[3/3]" in rec.message for rec in caplog.records)
+
+
+def test_e2e_ollama_failure_cleans_up_continues_queue_and_retries_next_run(
+    fake_drive: FakeDriveBackend,
+    tmp_path: Path,
+    fixed_clock,
+    monkeypatch,
+) -> None:
+    import json
+    import urllib.error
+    import urllib.request
+
+    from PIL import Image
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+
+    from note_pipeline.models import DriveFileStatus, PageRecognition, RenderResult
+    from note_pipeline.state import open_state_store
+
+    class MixedRtrAndStandardRenderer:
+        """Renders RTR notes with embedded text and Standard notes with fallback PNGs."""
+
+        def render_to_pdf(self, note_path: Path, temp_pdf_path: Path) -> RenderResult:
+            payload = note_path.read_text(encoding="utf-8")
+            cvs = canvas.Canvas(str(temp_pdf_path), pagesize=A4)
+            cvs.line(40, 700, 400, 700)
+            cvs.showPage()
+            cvs.save()
+
+            if payload.startswith("RTR:"):
+                return RenderResult(
+                    temp_pdf_path=temp_pdf_path,
+                    page_count=1,
+                    embedded_pages={
+                        0: PageRecognition(page_index=0, text=payload.removeprefix("RTR:"))
+                    },
+                )
+
+            png_path = temp_pdf_path.parent / "ocr_page_p0000.png"
+            Image.new("RGB", (300, 200), "white").save(png_path)
+            return RenderResult(
+                temp_pdf_path=temp_pdf_path,
+                page_count=1,
+                ocr_page_images={0: png_path},
+            )
+
+    # Seed 3 files: RTR before, Standard (needs Ollama) in middle, RTR after
+    fake_drive.seed_file("src_root", "01_FirstRtr.note", b"RTR:First RTR content")
+    std_item = fake_drive.seed_file("src_root", "02_Standard.note", b"STD:Needs Ollama")
+    fake_drive.seed_file("src_root", "03_LastRtr.note", b"RTR:Last RTR content")
+
+    temp_root = tmp_path / "ollama_ephemeral"
+    cfg = PipelineConfig(
+        source_folder_id="src_root",
+        destination_folder_id="dst_root",
+        state_db_path=tmp_path / "state.db",
+        temp_root=temp_root,
+        max_workers=1,
+        # Default ocr_backend="ollama" and use_embedded_recognition=True
+    )
+    assert cfg.ocr_backend == "ollama"
+
+    # Run 1: Ollama is down -> 02_Standard fails cleanly, temp dir cleaned, 01 & 03 still succeed!
+    def _ollama_down(req, timeout=None):
+        raise urllib.error.URLError("Ollama service stopped")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _ollama_down)
+
+    with open_state_store(cfg, fake_drive) as state:
+        pipeline = NoteSyncPipeline(
+            config=cfg,
+            drive=fake_drive,
+            state=state,
+            renderer=MixedRtrAndStandardRenderer(),
+            clock=fixed_clock,
+        )
+        s1 = pipeline.run()
+        assert s1.scanned == 3
+        assert s1.processed == 2
+        assert s1.failed == 1
+        assert list(temp_root.iterdir()) == []
+
+        dst_map = fake_drive.children_map("dst_root")
+        assert set(dst_map.keys()) == {
+            "01_FirstRtr.pdf",
+            "01_FirstRtr.txt",
+            "03_LastRtr.pdf",
+            "03_LastRtr.txt",
+            ".state.db",
+        }
+        # Failed file recorded as FAILED in SQLite so next sync automatically retries it
+        failed_rec = state.get_drive_file(std_item.file_id)
+        assert failed_rec is not None
+        assert failed_rec.status == DriveFileStatus.FAILED.value
+        assert failed_rec.last_error is not None
+
+        # Run 2: Ollama comes back online -> 01 & 03 skipped, 02_Standard retried and succeeds!
+        class _OllamaOkResp:
+            def read(self) -> bytes:
+                return json.dumps({"response": "Recovered Ollama Handwriting"}).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_: object) -> None:
+                pass
+
+        monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: _OllamaOkResp())
+        fake_drive.reset_counters()
+        s2 = pipeline.run()
+        assert s2.skipped == 2
+        assert s2.recreated == 1
+        assert s2.failed == 0
+        assert len(fake_drive.download_calls) == 1
+        assert list(temp_root.iterdir()) == []
+
+        dst_map2 = fake_drive.children_map("dst_root")
+        assert "02_Standard.pdf" in dst_map2
+        assert "02_Standard.txt" in dst_map2
+        assert (
+            fake_drive.contents[dst_map2["02_Standard.txt"].file_id].decode("utf-8")
+            == "Recovered Ollama Handwriting\n"
+        )
+        recovered_pdf_bytes = fake_drive.contents[dst_map2["02_Standard.pdf"].file_id]
+        recovered_pdf = PdfReader(io.BytesIO(recovered_pdf_bytes))
+        assert "Recovered Ollama Handwriting" in (recovered_pdf.pages[0].extract_text() or "")
+        assert len(recovered_pdf.pages[0].images) == 0
