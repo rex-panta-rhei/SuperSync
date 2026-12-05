@@ -12,6 +12,13 @@ import yaml
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+DEFAULT_OLLAMA_OCR_PROMPT = (
+    "Transcribe all handwritten and printed text visible in this note page verbatim. "
+    "Preserve line breaks, headings, and bullet lists as written. "
+    "Output ONLY the transcribed text with no preamble, explanation, or markdown code fences. "
+    "If the page contains no text, output an empty string."
+)
+
 
 def _sanitize_folder_id_segment(folder_id: str) -> str:
     """Convert a Google Drive folder ID into a safe single directory name."""
@@ -51,7 +58,14 @@ class PipelineConfig(BaseSettings):
     enable_links: bool = False
     use_embedded_recognition: bool = True
 
-    # Local offline OCR options (OCRmyPDF + Tesseract)
+    # Local offline OCR fallback backend ("ollama" Vision LLM default, or "tesseract")
+    ocr_backend: Literal["ollama", "tesseract"] = "ollama"
+    ollama_base_url: str = "http://localhost:11434"
+    ollama_model: str = "qwen2.5vl:7b"
+    ollama_timeout_seconds: float = Field(default=180.0, gt=0)
+    ollama_prompt: str = DEFAULT_OLLAMA_OCR_PROMPT
+
+    # Tesseract / OCRmyPDF options (used when ocr_backend == "tesseract")
     ocr_languages: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["eng"])
     ocr_force: bool = False
     ocr_deskew: bool = False
@@ -79,6 +93,22 @@ class PipelineConfig(BaseSettings):
     @classmethod
     def _expand_optional_path(cls, value: Path | None) -> Path | None:
         return value.expanduser() if value is not None else None
+
+    @field_validator("ollama_base_url", mode="after")
+    @classmethod
+    def _normalize_ollama_url(cls, value: str) -> str:
+        cleaned = value.strip().rstrip("/")
+        if not cleaned:
+            raise ValueError("ollama_base_url must not be empty")
+        return cleaned
+
+    @field_validator("ollama_model", mode="after")
+    @classmethod
+    def _validate_ollama_model(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("ollama_model must not be empty")
+        return cleaned
 
     @field_validator("ocr_languages", mode="before")
     @classmethod
@@ -128,20 +158,27 @@ class PipelineConfig(BaseSettings):
         Changing any rendering or OCR parameter alters this signature and triggers
         re-rendering and re-OCR on the next sync run.
         """
-        payload = {
+        payload: dict[str, Any] = {
             "renderer": "supernotelib",
             "vectorize": self.vectorize,
             "enable_links": self.enable_links,
             "use_embedded_recognition": self.use_embedded_recognition,
-            "ocr_engine": "ocrmypdf_tesseract",
-            "ocr_languages": sorted(self.ocr_languages),
-            "ocr_force": self.ocr_force,
-            "ocr_deskew": self.ocr_deskew,
-            "ocr_optimize": self.ocr_optimize,
-            "ocr_pagesegmode": self.ocr_pagesegmode,
-            "ocr_oversample": self.ocr_oversample,
+            "ocr_backend": self.ocr_backend,
             "ocr_strip_background": self.ocr_strip_background,
         }
+        if self.ocr_backend == "ollama":
+            payload["ollama_model"] = self.ollama_model
+            payload["ollama_prompt_sha256"] = hashlib.sha256(
+                self.ollama_prompt.encode("utf-8")
+            ).hexdigest()[:16]
+        else:
+            payload["ocr_engine"] = "ocrmypdf_tesseract"
+            payload["ocr_languages"] = sorted(self.ocr_languages)
+            payload["ocr_force"] = self.ocr_force
+            payload["ocr_deskew"] = self.ocr_deskew
+            payload["ocr_optimize"] = self.ocr_optimize
+            payload["ocr_pagesegmode"] = self.ocr_pagesegmode
+            payload["ocr_oversample"] = self.ocr_oversample
         encoded = json.dumps(payload, sort_keys=True).encode("utf-8")
         return hashlib.sha256(encoded).hexdigest()[:16]
 

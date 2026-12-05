@@ -26,7 +26,22 @@ enable_links: false
 # Prefer Supernote's embedded Real-Time Recognition text and fall back to Tesseract OCR per page
 use_embedded_recognition: true
 
-# Local offline OCR (via OCRmyPDF + Tesseract; only runs on pages without embedded RTR text)
+# Local offline OCR fallback (only runs on pages without embedded Supernote RTR text)
+# Backend: "ollama" (recommended default, local Vision LLM) or "tesseract" (OCRmyPDF + Tesseract)
+ocr_backend: "ollama"
+
+# Ollama Vision LLM settings (used when ocr_backend: "ollama")
+ollama_base_url: "http://localhost:11434"
+ollama_model: "qwen2.5vl:7b"
+ollama_timeout_seconds: 180.0
+# Optional custom transcription prompt (defaults to verbatim text-only transcription)
+# ollama_prompt: "Transcribe all handwritten text verbatim..."
+
+# Hide Supernote background templates (BGLAYER: lines/grids/dots) during OCR while keeping
+# the template visible in the final PDF. Helpful for lined/grid Standard .note files.
+ocr_strip_background: false
+
+# Tesseract / OCRmyPDF settings (only used when ocr_backend: "tesseract")
 ocr_languages:
   - "eng"
 # Keep false to preserve crisp vector strokes & small PDF sizes (uses skip_text=True).
@@ -41,9 +56,6 @@ ocr_jobs: 1
 # ocr_pagesegmode: 6
 # Optional minimum DPI (72-1200) for rasterizing images/strokes sent to Tesseract (e.g. 300)
 # ocr_oversample: 300
-# Hide Supernote background templates (BGLAYER: lines/grids/dots) during the Tesseract OCR pass
-# while keeping the template visible in the final PDF. Helpful for lined/grid Standard .note files.
-ocr_strip_background: false
 
 # Destination update & collision behavior
 # update_strategy: "update_in_place" (preserves Drive links & version history) or "replace_file"

@@ -21,7 +21,7 @@ from note_pipeline.models import (
     SyncActionKind,
     SyncProgressEvent,
 )
-from note_pipeline.ocr import OcrEngine, OcrMyPdfEngine
+from note_pipeline.ocr import OcrEngine, OcrMyPdfEngine, OllamaVisionOcrEngine
 from note_pipeline.render import NoteRenderer, SupernoteRenderer
 from note_pipeline.source_sync import plan_sync_actions, scan_source_notes
 from note_pipeline.state import (
@@ -31,6 +31,25 @@ from note_pipeline.state import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _build_default_ocr_engine(config: PipelineConfig) -> OcrEngine:
+    if config.ocr_backend == "ollama":
+        return OllamaVisionOcrEngine(
+            base_url=config.ollama_base_url,
+            model=config.ollama_model,
+            timeout_seconds=config.ollama_timeout_seconds,
+            prompt=config.ollama_prompt,
+        )
+    return OcrMyPdfEngine(
+        languages=config.ocr_languages,
+        force_ocr=config.ocr_force,
+        deskew=config.ocr_deskew,
+        optimize=config.ocr_optimize,
+        jobs=config.ocr_jobs,
+        pagesegmode=config.ocr_pagesegmode,
+        oversample=config.ocr_oversample,
+    )
 
 
 class NoteSyncPipeline:
@@ -54,16 +73,9 @@ class NoteSyncPipeline:
             enable_links=config.enable_links,
             use_embedded_recognition=config.use_embedded_recognition,
             strip_background_for_ocr=config.ocr_strip_background,
+            render_fallback_images=(config.ocr_backend == "ollama"),
         )
-        self.ocr_engine: OcrEngine = ocr_engine or OcrMyPdfEngine(
-            languages=config.ocr_languages,
-            force_ocr=config.ocr_force,
-            deskew=config.ocr_deskew,
-            optimize=config.ocr_optimize,
-            jobs=config.ocr_jobs,
-            pagesegmode=config.ocr_pagesegmode,
-            oversample=config.ocr_oversample,
-        )
+        self.ocr_engine: OcrEngine = ocr_engine or _build_default_ocr_engine(config)
         self.publisher = DestinationPublisher(
             drive=drive,
             state=state,
@@ -382,6 +394,8 @@ class NoteSyncPipeline:
                     ocr_kwargs["embedded_pages"] = render_result.embedded_pages
                 if self.config.ocr_strip_background and render_result.strokes_only_images:
                     ocr_kwargs["strokes_only_images"] = render_result.strokes_only_images
+                if render_result.ocr_page_images:
+                    ocr_kwargs["ocr_page_images"] = render_result.ocr_page_images
 
                 ocr_result = self.ocr_engine.process(
                     render_result.temp_pdf_path,

@@ -7,6 +7,7 @@ pkgs.mkShell {
     qpdf
     jbig2enc
     pngquant
+    ollama # CPU default; swap for ollama-vulkan, ollama-rocm, or ollama-cuda (unfree)
   ];
   LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
     pkgs.stdenv.cc.cc.lib
