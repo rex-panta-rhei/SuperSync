@@ -33,6 +33,8 @@ ocr_backend: "ollama"
 # Ollama Vision LLM settings (used when ocr_backend: "ollama")
 ollama_base_url: "http://localhost:11434"
 ollama_model: "qwen2.5vl:7b"
+# Disable thinking/reasoning traces by default (uses lowest level on always-thinking models)
+ollama_think: false
 ollama_timeout_seconds: 180.0
 # Optional custom transcription prompt (defaults to verbatim text-only transcription)
 # ollama_prompt: "Transcribe all handwritten text verbatim..."

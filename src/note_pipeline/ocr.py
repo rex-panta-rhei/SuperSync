@@ -6,6 +6,7 @@ import base64
 import csv
 import io
 import json
+import logging
 import re
 import statistics
 import subprocess
@@ -25,10 +26,14 @@ from reportlab.pdfgen import canvas
 from note_pipeline.config import DEFAULT_OLLAMA_OCR_PROMPT
 from note_pipeline.models import OcrResult, PageRecognition, RecognizedWord
 
+logger = logging.getLogger(__name__)
+
 _FONT_LOCK = threading.Lock()
 _OVERLAY_FONT_NAME: str | None = None
 _OCR_SKIPPED_RE = re.compile(r"^\s*\[OCR skipped on page\(s\)\s+[0-9,\-\s]+\]\s*$")
 _FENCE_RE = re.compile(r"^\s*```[a-zA-Z0-9_-]*\n(.*?)\n```\s*$", re.DOTALL)
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_UNCLOSED_THINK_RE = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
 
 
 class OcrEngine(Protocol):
@@ -606,8 +611,10 @@ class OcrMyPdfEngine:
 
 
 def _clean_llm_ocr_output(raw: str) -> str:
-    """Strip accidental outer markdown code fences and normalize whitespace."""
-    stripped = raw.strip()
+    """Strip inline <think> blocks, accidental outer markdown fences, and outer whitespace."""
+    cleaned = _THINK_BLOCK_RE.sub("", raw)
+    cleaned = _UNCLOSED_THINK_RE.sub("", cleaned)
+    stripped = cleaned.strip()
     match = _FENCE_RE.match(stripped)
     if match:
         stripped = match.group(1).strip()
@@ -699,52 +706,90 @@ class OllamaVisionOcrEngine:
         *,
         base_url: str = "http://localhost:11434",
         model: str = "qwen2.5vl:7b",
+        think: bool = False,
         timeout_seconds: float = 180.0,
         prompt: str = DEFAULT_OLLAMA_OCR_PROMPT,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
+        self.think = think
         self.timeout_seconds = timeout_seconds
         self.prompt = prompt
+        self._send_think = True
         self._request_lock = threading.Lock()
 
-    def _transcribe_image(self, image_path: Path) -> str:
-        img_b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
-        payload = json.dumps(
-            {
-                "model": self.model,
-                "prompt": self.prompt,
-                "images": [img_b64],
-                "stream": False,
-                "options": {"temperature": 0},
-            }
-        ).encode("utf-8")
-
+    def _post_generate(self, payload_obj: dict[str, Any]) -> str:
+        payload = json.dumps(payload_obj).encode("utf-8")
         req = urllib.request.Request(
             f"{self.base_url}/api/generate",
             data=payload,
             headers={"Content-Type": "application/json"},
             method="POST",
         )
+        with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+            return resp.read().decode("utf-8")
+
+    def _transcribe_image(self, image_path: Path) -> str:
+        img_b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
+        base_payload: dict[str, Any] = {
+            "model": self.model,
+            "prompt": self.prompt,
+            "images": [img_b64],
+            "stream": False,
+            "options": {"temperature": 0},
+        }
 
         with self._request_lock:
+            include_think = self._send_think
+            payload_obj = (
+                {**base_payload, "think": self.think} if include_think else dict(base_payload)
+            )
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
-                    raw_body = resp.read().decode("utf-8")
+                raw_body = self._post_generate(payload_obj)
             except urllib.error.HTTPError as exc:
                 err_body = ""
                 try:
                     err_body = exc.read().decode("utf-8", errors="replace").strip()
                 except Exception:
                     pass
-                if exc.code == 404 or "not found" in err_body.lower():
+                # Legacy Ollama servers may reject even "think": false on non-thinking models.
+                if (
+                    include_think
+                    and self.think is False
+                    and exc.code == 400
+                    and "does not support thinking" in err_body.lower()
+                ):
+                    logger.info(
+                        "Ollama server rejected think=false for %s; retrying without think field",
+                        self.model,
+                    )
+                    self._send_think = False
+                    try:
+                        raw_body = self._post_generate(dict(base_payload))
+                    except urllib.error.HTTPError as retry_exc:
+                        retry_body = ""
+                        try:
+                            retry_body = retry_exc.read().decode("utf-8", errors="replace").strip()
+                        except Exception:
+                            pass
+                        raise RuntimeError(
+                            f"Ollama HTTP {retry_exc.code} from {self.base_url}: "
+                            f"{retry_body or retry_exc.reason}"
+                        ) from retry_exc
+                    except (urllib.error.URLError, TimeoutError, OSError) as retry_exc:
+                        raise RuntimeError(
+                            f"Ollama request failed at {self.base_url} (model={self.model}): "
+                            f"{retry_exc}"
+                        ) from retry_exc
+                elif exc.code == 404 or "not found" in err_body.lower():
                     raise RuntimeError(
                         f"Ollama model {self.model!r} not found at {self.base_url}. "
                         f"Pull it with: ollama pull {self.model}"
                     ) from exc
-                raise RuntimeError(
-                    f"Ollama HTTP {exc.code} from {self.base_url}: {err_body or exc.reason}"
-                ) from exc
+                else:
+                    raise RuntimeError(
+                        f"Ollama HTTP {exc.code} from {self.base_url}: {err_body or exc.reason}"
+                    ) from exc
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 raise RuntimeError(
                     f"Ollama request failed at {self.base_url} (model={self.model}): {exc}"

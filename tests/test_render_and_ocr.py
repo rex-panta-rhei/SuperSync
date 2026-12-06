@@ -649,7 +649,12 @@ def test_ollama_engine_hybrid_rtr_and_ollama_fallback_preserves_vectors(
         body = json.loads(req.data.decode("utf-8"))
         captured_requests.append((req.full_url, body))
         return _FakeHttpResp(
-            {"response": "```text\nOllama Transcribed Page One\n- Bullet item\n```"}
+            {
+                "response": (
+                    "<think>Examining handwritten strokes...</think>\n"
+                    "```text\nOllama Transcribed Page One\n- Bullet item\n```"
+                )
+            }
         )
 
     monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
@@ -673,6 +678,7 @@ def test_ollama_engine_hybrid_rtr_and_ollama_fallback_preserves_vectors(
     req_url, req_body = captured_requests[0]
     assert req_url == "http://localhost:11434/api/generate"
     assert req_body["model"] == "qwen2.5vl:7b"
+    assert req_body["think"] is False
     assert req_body["stream"] is False
     assert req_body["options"] == {"temperature": 0}
     assert len(req_body["images"]) == 1
@@ -684,6 +690,7 @@ def test_ollama_engine_hybrid_rtr_and_ollama_fallback_preserves_vectors(
     txt = out_txt.read_text(encoding="utf-8")
     assert txt == "MyScript RTR Page Zero\n\nOllama Transcribed Page One\n- Bullet item\n"
     assert "```" not in txt
+    assert "<think>" not in txt
 
     reader = PdfReader(str(out_pdf))
     assert len(reader.pages) == 2
@@ -790,3 +797,133 @@ def test_ollama_engine_skips_http_when_all_pages_embedded_and_fails_cleanly_on_e
     ok_missing, msg_missing = check_ollama_ready("http://localhost:11434", "gemma3:12b")
     assert ok_missing is False
     assert "ollama pull gemma3:12b" in msg_missing
+
+
+def test_ollama_engine_think_toggle_and_legacy_400_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import urllib.error
+    import urllib.request
+
+    from PIL import Image
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+
+    from note_pipeline.ocr import OllamaVisionOcrEngine, _clean_llm_ocr_output
+
+    # 1. _clean_llm_ocr_output strips closed and unclosed <think> blocks plus fences
+    assert _clean_llm_ocr_output("<THINK>step 1</THINK>\nHello world") == "Hello world"
+    assert _clean_llm_ocr_output("Keep this\n<think>truncated reasoning...") == "Keep this"
+    assert _clean_llm_ocr_output("<think>only reasoning") == ""
+
+    vec_pdf = tmp_path / "two_pages.pdf"
+    cvs = canvas.Canvas(str(vec_pdf), pagesize=A4)
+    cvs.line(50, 700, 400, 700)
+    cvs.showPage()
+    cvs.line(50, 650, 400, 650)
+    cvs.showPage()
+    cvs.save()
+
+    p0_png = tmp_path / "p0.png"
+    p1_png = tmp_path / "p1.png"
+    Image.new("RGB", (200, 200), "white").save(p0_png)
+    Image.new("RGB", (200, 200), "white").save(p1_png)
+
+    class _OkResp:
+        def __init__(self, text: str) -> None:
+            self._data = json.dumps({"response": text}).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            pass
+
+    def _http_400_no_think(url: str) -> urllib.error.HTTPError:
+        err_payload = json.dumps(
+            {"error": '"qwen2.5vl:7b" does not support thinking'}
+        ).encode("utf-8")
+        return urllib.error.HTTPError(
+            url=url,
+            code=400,
+            msg="Bad Request",
+            hdrs=None,  # type: ignore[arg-type]
+            fp=io.BytesIO(err_payload),
+        )
+
+    # 2. Legacy server rejects "think": false with HTTP 400 -> retries once without
+    #    "think" and caches the fallback for subsequent pages.
+    sent_payloads: list[dict[str, object]] = []
+    page_counter = 0
+
+    def _legacy_server(req, timeout=None):
+        nonlocal page_counter
+        body = json.loads(req.data.decode("utf-8"))
+        sent_payloads.append(body)
+        if "think" in body:
+            raise _http_400_no_think(req.full_url)
+        page_counter += 1
+        return _OkResp(f"Legacy Page {page_counter}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _legacy_server)
+    legacy_engine = OllamaVisionOcrEngine(model="qwen2.5vl:7b", think=False)
+    out_pdf = tmp_path / "legacy.pdf"
+    out_txt = tmp_path / "legacy.txt"
+    res = legacy_engine.process(
+        vec_pdf,
+        out_pdf,
+        out_txt,
+        ocr_page_images={0: p0_png, 1: p1_png},
+    )
+    assert res.ocr_fallback_pages == 2
+    assert out_txt.read_text(encoding="utf-8") == "Legacy Page 1\n\nLegacy Page 2\n"
+    # Page 0: attempted think=False (400), retried without think (200);
+    # Page 1: omitted think immediately (200).
+    assert len(sent_payloads) == 3
+    assert sent_payloads[0]["think"] is False
+    assert "think" not in sent_payloads[1]
+    assert "think" not in sent_payloads[2]
+
+    # 3. Explicit think=True sends "think": True and surfaces HTTP 400 if unsupported
+    think_true_payloads: list[dict[str, object]] = []
+
+    def _reject_think_true(req, timeout=None):
+        body = json.loads(req.data.decode("utf-8"))
+        think_true_payloads.append(body)
+        raise _http_400_no_think(req.full_url)
+
+    monkeypatch.setattr(urllib.request, "urlopen", _reject_think_true)
+    think_engine = OllamaVisionOcrEngine(model="qwen2.5vl:7b", think=True)
+    fail_pdf = tmp_path / "think_fail.pdf"
+    fail_txt = tmp_path / "think_fail.txt"
+    with pytest.raises(RuntimeError, match="does not support thinking"):
+        think_engine.process(
+            vec_pdf,
+            fail_pdf,
+            fail_txt,
+            ocr_page_images={0: p0_png, 1: p1_png},
+        )
+    assert len(think_true_payloads) == 1
+    assert think_true_payloads[0]["think"] is True
+    assert not fail_pdf.exists()
+    assert not fail_txt.exists()
+
+    # 4. Pipeline wiring forwards config.ollama_think into OllamaVisionOcrEngine
+    from note_pipeline.config import PipelineConfig
+    from note_pipeline.pipeline import _build_default_ocr_engine
+
+    default_engine = _build_default_ocr_engine(
+        PipelineConfig(source_folder_id="s", destination_folder_id="d")
+    )
+    assert isinstance(default_engine, OllamaVisionOcrEngine)
+    assert default_engine.think is False
+
+    enabled_engine = _build_default_ocr_engine(
+        PipelineConfig(source_folder_id="s", destination_folder_id="d", ollama_think=True)
+    )
+    assert isinstance(enabled_engine, OllamaVisionOcrEngine)
+    assert enabled_engine.think is True

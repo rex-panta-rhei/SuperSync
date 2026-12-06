@@ -62,6 +62,7 @@ class PipelineConfig(BaseSettings):
     ocr_backend: Literal["ollama", "tesseract"] = "ollama"
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "qwen2.5vl:7b"
+    ollama_think: bool = False
     ollama_timeout_seconds: float = Field(default=180.0, gt=0)
     ollama_prompt: str = DEFAULT_OLLAMA_OCR_PROMPT
 
@@ -168,6 +169,7 @@ class PipelineConfig(BaseSettings):
         }
         if self.ocr_backend == "ollama":
             payload["ollama_model"] = self.ollama_model
+            payload["ollama_think"] = self.ollama_think
             payload["ollama_prompt_sha256"] = hashlib.sha256(
                 self.ollama_prompt.encode("utf-8")
             ).hexdigest()[:16]

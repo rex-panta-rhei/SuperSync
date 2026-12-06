@@ -174,6 +174,7 @@ Changing any rendering or OCR setting alters the cached pipeline signature and a
 | `ocr_backend` | `"ollama"` | All fallback pages | Choose `"ollama"` (local Vision LLM, best handwriting accuracy, preserves vector PDFs) or `"tesseract"` (OCRmyPDF + Tesseract). |
 | `ollama_base_url` | `"http://localhost:11434"` | `ollama` | Base URL of your local or LAN Ollama server. |
 | `ollama_model` | `"qwen2.5vl:7b"` | `ollama` | Any vision-capable Ollama model tag. Changing the model automatically re-OCRs notes on the next sync. |
+| `ollama_think` | `false` | `ollama` | Controls Ollama's `/api/generate` `think` flag. `false` disables reasoning traces on toggleable thinking models (and selects the lowest level on always-thinking models), automatically retrying without `think` on older Ollama servers that reject it. Set `true` to enable thinking on supported models. |
 | `ollama_timeout_seconds` | `180.0` | `ollama` | Per-page HTTP timeout in seconds. Increase (e.g. `300`) on slower CPU-only hosts. |
 | `ollama_prompt` | *(verbatim text prompt)* | `ollama` | Custom transcription instruction sent alongside each page image. |
 | `ocr_strip_background` | `false` | `ollama` & `tesseract` | Hides Supernote's `BGLAYER` (ruled lines, grids, dots) onto solid white for the OCR pass while keeping the visible template in the final PDF. Helpful for lined/grid Standard `.note` files; leave `false` if you want printed form/template headings transcribed too. |
