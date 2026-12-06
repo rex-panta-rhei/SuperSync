@@ -219,3 +219,7 @@ ocr_pagesegmode: 6
 pytest
 ruff check src tests
 ```
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE). Copyright 2026 `rex-panta-rhei` — see [NOTICE](NOTICE).
