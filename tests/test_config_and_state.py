@@ -27,12 +27,14 @@ def test_config_precedence_yaml_env_cli(tmp_path: Path, monkeypatch: pytest.Monk
 
     monkeypatch.setenv("NOTE_PIPELINE_MAX_WORKERS", "3")
     monkeypatch.setenv("NOTE_PIPELINE_OCR_LANGUAGES", "eng,deu")
+    monkeypatch.setenv("NOTE_PIPELINE_OLLAMA_THINK", "true")
 
     cfg = load_config(cfg_file, overrides={"max_workers": 2})
     assert cfg.source_folder_id == "yaml_src"
     assert cfg.destination_folder_id == "yaml_dst"
     assert cfg.max_workers == 2  # CLI override beats env and YAML
     assert cfg.ocr_languages == ["eng", "deu"]  # env beats YAML
+    assert cfg.ollama_think is True  # bool env var parsed
 
 
 def test_config_rejects_same_source_and_destination() -> None:
@@ -54,6 +56,7 @@ def test_pipeline_signature_changes_with_ocr_or_render_settings() -> None:
     assert c_ollama.ocr_backend == "ollama"
     assert c_ollama.ollama_base_url == "http://localhost:11434"
     assert c_ollama.ollama_model == "qwen2.5vl:7b"
+    assert c_ollama.ollama_think is False
     assert c_ollama.ocr_force is False
     assert c_ollama.ocr_pagesegmode is None
     assert c_ollama.ocr_oversample is None
@@ -68,6 +71,7 @@ def test_pipeline_signature_changes_with_ocr_or_render_settings() -> None:
         PipelineConfig(
             source_folder_id="s", destination_folder_id="d", ollama_model="qwen2.5vl:3b"
         ),
+        PipelineConfig(source_folder_id="s", destination_folder_id="d", ollama_think=True),
         PipelineConfig(
             source_folder_id="s", destination_folder_id="d", ollama_prompt="Custom prompt"
         ),

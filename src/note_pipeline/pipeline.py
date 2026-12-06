@@ -38,6 +38,7 @@ def _build_default_ocr_engine(config: PipelineConfig) -> OcrEngine:
         return OllamaVisionOcrEngine(
             base_url=config.ollama_base_url,
             model=config.ollama_model,
+            think=config.ollama_think,
             timeout_seconds=config.ollama_timeout_seconds,
             prompt=config.ollama_prompt,
         )
